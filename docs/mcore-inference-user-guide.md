@@ -504,7 +504,7 @@ used fields:
 | `image_preprocessing_config` | Image preprocessing for vision-language models |
 | `use_flashinfer_fused_rope` | Use FlashInfer's fused RoPE kernel |
 | `ep_consensus_interval`, `use_synchronous_zmq_collectives` | MoE and expert-parallel coordination tuning |
-| `host` | Address that the coordinator and the engine ranks' own ZMQ sockets bind to. Defaults to `127.0.0.1` (loopback), so nothing is reachable from another machine. Multi-node inference or RL must opt in, typically with `0.0.0.0`; peers are then given each machine's hostname to connect to. The sockets have no authentication or encryption, so only use `0.0.0.0` on an isolated or secure network (CLI: `--host`). The HTTP frontend binds separately, see [OpenAI-Compatible HTTP Server](#openai-compatible-http-server) |
+| `coordinator_host` | Address that the coordinator and the engine ranks' own ZMQ sockets bind to. Defaults to `127.0.0.1` (loopback), so nothing is reachable from another machine. Multi-node inference or RL must opt in, typically with `0.0.0.0`; peers are then given each machine's hostname to connect to. The sockets have no authentication or encryption, so only use `0.0.0.0` on an isolated or secure network (CLI: `--coordinator-host`). The HTTP frontend binds separately (`--host`), see [OpenAI-Compatible HTTP Server](#openai-compatible-http-server) |
 | `track_paused_request_events`, `track_generated_token_events`, `metrics_writer`, `logging_step_interval` | Observability |
 
 ```python
@@ -697,9 +697,12 @@ prefix-cache hits as `usage.prompt_tokens_details.cached_tokens`.
 The server binds to `127.0.0.1` by default, so only the same machine can connect.
 To accept clients from other machines (for example, multi-node RL environments),
 opt in with `ServeConfig(host="0.0.0.0")`, or `--host 0.0.0.0` in the launch
-scripts (which also sets the coordinator and engine sockets). **Only use `0.0.0.0` on an
-isolated or secure network.** The server has no authentication, and the
-coordinator and engine sockets have no authentication or encryption.
+scripts. This only affects the HTTP server. The coordinator and engine ZMQ sockets
+have their own address, `coordinator_host` / `--coordinator-host`, which also
+defaults to `127.0.0.1` and has to be opened separately for multi-node runs.
+**Only use `0.0.0.0` on an isolated or secure network.** The server has no
+authentication, and the coordinator and engine sockets have no authentication or
+encryption.
 
 The runnable script is
 [`examples/inference/launch_inference_server.py`](https://github.com/NVIDIA/Megatron-LM/blob/main/examples/inference/launch_inference_server.py),

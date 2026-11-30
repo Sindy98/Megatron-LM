@@ -365,8 +365,9 @@ async def run_text_generation_server(
         engine (DynamicInferenceEngine): The dynamic inference engine.
         coordinator_port (int): The network port for the dynamic inference DP coordinator.
         server_port (int): The network for port the frontend text generation server.
-        hostname (str | None): Address that the coordinator, the engine sockets and the HTTP
-            frontend bind to. None binds loopback (``127.0.0.1``).
+        hostname (str | None): Address that the HTTP frontend binds to. None binds loopback
+            (``127.0.0.1``). The coordinator and engine sockets use the engine's
+            `coordinator_host` (``--coordinator-host``) instead.
         chat_template (str | None): Inline chat template or contents loaded from a file.
         default_temperature (float | None): Sampling default when a request omits
             `temperature`. None leaves it unset so the model's generation_config.json
@@ -381,7 +382,6 @@ async def run_text_generation_server(
     coordinator_addr = await engine.start_listening_to_data_parallel_coordinator(
         inference_coordinator_port=coordinator_port,
         launch_inference_coordinator=True,
-        hostname=hostname,
     )
 
     num_replicas = getattr(args, 'frontend_replicas', -1)

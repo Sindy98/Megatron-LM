@@ -75,7 +75,7 @@ class TestExposedWarning:
 
 class TestConfigDefaults:
     def test_inference_config_defaults_to_loopback(self):
-        assert InferenceConfig().host == "127.0.0.1"
+        assert InferenceConfig().coordinator_host == "127.0.0.1"
 
     def test_cli_defaults_to_loopback_and_reaches_the_config(self):
         import argparse
@@ -84,9 +84,21 @@ class TestConfigDefaults:
         from megatron.training.config.inference_config import InferenceSetupConfig
 
         parser = _add_inference_args(argparse.ArgumentParser())
-        assert parser.parse_args([]).host is None
-        assert parser.parse_args(["--host", "0.0.0.0"]).host == "0.0.0.0"
-        assert InferenceSetupConfig().host is None
+        assert parser.parse_args([]).coordinator_host is None
+        assert parser.parse_args(["--coordinator-host", "0.0.0.0"]).coordinator_host == "0.0.0.0"
+        assert InferenceSetupConfig().coordinator_host is None
+
+    def test_http_and_engine_addresses_are_separate_flags(self):
+        import argparse
+
+        from megatron.training.arguments import _add_inference_args
+        from megatron.training.config.inference_config import InferenceSetupConfig
+
+        parser = _add_inference_args(argparse.ArgumentParser())
+        args = parser.parse_args(["--host", "0.0.0.0"])
+        # --host opens the HTTP frontend only; the engine sockets stay on their own address.
+        assert args.host == "0.0.0.0" and args.coordinator_host is None
+        assert not hasattr(InferenceSetupConfig(), "host")
 
     def test_serve_config_defaults_to_loopback(self):
         from megatron.core.inference.apis import ServeConfig

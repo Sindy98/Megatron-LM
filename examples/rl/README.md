@@ -140,13 +140,14 @@ ENV_DEPENDENT="\
   --env-config $ENV_CONFIG "
 
 
-# --host 0.0.0.0 is needed across nodes. Only use 0.0.0.0 on an isolated or
-# secure network: the inference sockets have no authentication or encryption.
+# --coordinator-host 0.0.0.0 is needed across nodes (add --host 0.0.0.0 as well if environments on
+# other nodes call the inference server). Only use 0.0.0.0 on an isolated or secure network: the
+# inference sockets have no authentication or encryption.
 torchrun \
     --nproc-per-node=8 \
     --nnodes=8 \
     train_rl.py \
-    --host 0.0.0.0 \
+    --coordinator-host 0.0.0.0 \
     --mock-data \
     --distributed-timeout-minutes 60 \
     --train-samples 48828125 \

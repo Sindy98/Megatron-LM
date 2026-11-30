@@ -870,11 +870,11 @@ class InferenceConfig:
     consisting of the string label and the target dtype.
     """
 
-    host: str = "127.0.0.1"
+    coordinator_host: str = "127.0.0.1"
     """Address that the coordinator and engine ZMQ sockets bind to: the inference coordinator and
     the sockets the engine ranks open among themselves (collectives, request fan-out and
     KV-handoff completion). It does not affect the HTTP frontend, which has its own address
-    (`ServeConfig.host`).
+    (`ServeConfig.host`, or `--host` in the launch scripts).
 
     The default is loopback, so nothing is reachable from another machine. Multi-node inference
     or RL has to opt in with a wider address, typically ``0.0.0.0`` (every interface). Peers are

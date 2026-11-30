@@ -265,13 +265,13 @@ class InferenceSetupConfig:
     """Use synchronous ZMQ collectives for inference. Helps in reducing performance variability for
     MoEs."""
 
-    host: str | None = None
-    """Address that the inference coordinator, the engine ranks' own sockets and the HTTP frontend
-    bind to. None binds ``127.0.0.1`` (loopback), which only accepts connections from the same
-    machine.
+    coordinator_host: str | None = None
+    """Address that the inference coordinator and the engine ranks' own ZMQ sockets bind to. None
+    binds ``127.0.0.1`` (loopback), which only accepts connections from the same machine.
     Multi-node inference or RL must set this to a wider address, typically ``0.0.0.0`` (every
     interface); peers are then given this machine's hostname. The sockets have no authentication
-    or encryption, so only use ``0.0.0.0`` on an isolated or secure network."""
+    or encryption, so only use ``0.0.0.0`` on an isolated or secure network. The HTTP frontend
+    has its own address (``--host``)."""
 
     inference_shards: str | None = None
     """Partition the world using comma-separated ``key=value`` fields per shard, with
@@ -502,7 +502,7 @@ class InferenceSetupConfig:
             mamba_replay_ssm=self.mamba_replay_ssm,
             mamba_replay_buffer_len=self.mamba_replay_buffer_len,
             use_synchronous_zmq_collectives=self.inference_use_synchronous_zmq_collectives,
-            host=resolve_bind_host(self.host),
+            coordinator_host=resolve_bind_host(self.coordinator_host),
             sampling_backend=self.inference_dynamic_batching_sampling_backend,
             offset_sampling_seed_by_dp_rank=self.offset_sampling_seed_by_dp_rank,
             async_sched_mode=AsyncScheduleMode(self.inference_dynamic_batching_async_sched_mode),

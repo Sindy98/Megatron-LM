@@ -40,7 +40,6 @@ from megatron.training.global_vars import get_run_config, get_tokenizer, set_run
 def add_serve_args(parser: ArgumentParser) -> ArgumentParser:
     parser = add_inference_args(parser)
     group = parser.add_argument_group(title='High-level inference server')
-    group.add_argument("--coordinator-host", type=str, default=None)
     group.add_argument("--coordinator-port", type=int, default=None)
     group.add_argument("--port", type=int, default=5000, help="HTTP bind port")
     group.add_argument("--parsers", type=str, nargs="+", default=[], help="Response parser names")

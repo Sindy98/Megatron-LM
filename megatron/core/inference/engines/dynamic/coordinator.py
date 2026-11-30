@@ -181,7 +181,7 @@ class CoordinatorMixin:
                 process will spawn and manage the `InferenceCoordinator`
                 process. Defaults to True.
             hostname (str | None): Address to bind the coordinator and engine ZMQ sockets to.
-                If None, uses the engine's `host` (loopback by default), which only
+                If None, uses the engine's `coordinator_host` (loopback by default), which only
                 accepts connections from the same machine. Set it to ``0.0.0.0`` for
                 multi-node inference; the addresses handed to peers then use this machine's
                 hostname. Only use ``0.0.0.0`` on an isolated or secure network: the sockets
@@ -228,7 +228,7 @@ class CoordinatorMixin:
         self.is_dp_coordinator = (dp_rank == 0) and self.is_mp_coordinator
 
         # Every socket below, and the coordinator process, binds to this address.
-        hostname = resolve_bind_host(hostname or getattr(self, "host", None))
+        hostname = resolve_bind_host(hostname or getattr(self, "coordinator_host", None))
         local_ip = advertised_host(hostname)
         exposed_warning = exposed_bind_host_warning(hostname)
         if exposed_warning is not None and torch.distributed.get_rank() == 0:
