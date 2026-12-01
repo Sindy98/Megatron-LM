@@ -315,7 +315,7 @@ def test_mxfp8_sync_rounds_main_weights_to_model_dtype(distributed_setup, placem
     with fully_shard_context(FsdpContext(device=device)):
         fully_shard(model, mesh=mesh, placements=placements)
     [group] = [g for g in model.parameter_groups if isinstance(g.model_weight, QuantizedDBuffer)]
-    assert group.compute_dtype == torch.bfloat16
+    assert group.nominal_dtype == torch.bfloat16
 
     planes = group.post_optimizer_model_weight.planes
     before = [plane.local_buffer.clone() for plane in planes]
