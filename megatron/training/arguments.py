@@ -21,6 +21,10 @@ from megatron.core.model_parallel_config import (
     _parse_pad_packed_seq_alignment,
     normalize_gtp_nccl_ub,
 )
+from megatron.core.optimizer.optimizer_config import (
+    LAYER_WISE_PARAM_LAYOUTS,
+    resolve_layer_wise_distributed_optimizer,
+)
 from megatron.core.quantization.utils import (
     kitchen_quantization_recipe_config,
     load_quantization_recipe,
@@ -1934,20 +1938,17 @@ def validate_args(args, defaults={}):
     # Dev keeps resolving the effective LayerWise optimizer (including the deprecated dist_muon
     # alias) on the legacy args namespace for args-based consumers. The rule is identical to
     # OptimizerConfig.finalize_optimizer_config(), so the run config resolves to the same values.
-    args.use_layer_wise_distributed_optimizer = False
-    if args.optimizer not in ('sgd', 'adam'):
-        if args.optimizer == 'dist_muon':
-            warn_rank_0(
-                "optimizer='dist_muon' is deprecated. "
-                "Use --optimizer muon --use-distributed-optimizer instead."
-            )
-            args.optimizer = 'muon'
-            args.use_layer_wise_distributed_optimizer = True
-
-        if args.use_distributed_optimizer:
-            args.use_layer_wise_distributed_optimizer = True
-            args.use_distributed_optimizer = False
-    will_be_layer_wise = args.use_layer_wise_distributed_optimizer
+    if args.optimizer == 'dist_muon':
+        warn_rank_0(
+            "optimizer='dist_muon' is deprecated. "
+            "Use --optimizer muon --use-distributed-optimizer instead."
+        )
+    args.optimizer, will_be_layer_wise = resolve_layer_wise_distributed_optimizer(
+        args.optimizer,
+        args.use_distributed_optimizer,
+        getattr(args, 'use_layer_wise_distributed_optimizer', False),
+    )
+    args.use_layer_wise_distributed_optimizer = will_be_layer_wise
     if args.optimizer not in ('sgd', 'adam'):
         if (
             args.optimizer == 'muon'
@@ -1968,50 +1969,6 @@ def validate_args(args, defaults={}):
         else:
             assert args.ckpt_format in ["torch", "torch_dist"], "Emerging optimizer supports torch and torch_dist checkpoint format."
 
-    if will_be_layer_wise:
-        if not args.use_layer_wise_param_layout:
-            # Decoupled compact LayerWise: fp8 parameter gather is supported via the FP8-aware
-            # whole-param all-gather. Only mxfp8/blockwise (fp4 out of scope); mxfp8 needs
-            # reuse_grad_buf. fp4 is rejected unconditionally -- the LayerWise gather routes
-            # buckets by is_float8tensor, so an NVFP4 param would silently take the raw
-            # flatten path.
-            assert not getattr(args, 'fp4_param_gather', False), (
-                "Decoupled compact LayerWise DDP layout supports fp8 parameter gather only "
-                "(mxfp8 or blockwise); fp4_param_gather is out of scope."
-            )
-            if args.fp8_param_gather:
-                assert args.fp8_recipe in ('mxfp8', 'blockwise'), (
-                    "fp8 parameter gather on the decoupled compact LayerWise DDP layout requires "
-                    f"fp8_recipe in {{'mxfp8', 'blockwise'}}; got {args.fp8_recipe!r}."
-                )
-                if args.fp8_recipe == 'mxfp8':
-                    assert args.reuse_grad_buf_for_mxfp8_param_ag, (
-                        "mxfp8 + --fp8-param-gather on the decoupled compact LayerWise DDP layout "
-                        "requires --reuse-grad-buf-for-mxfp8-param-ag (or use fp8_recipe='blockwise')."
-                    )
-            assert args.num_distributed_optimizer_instances == 1, (
-                "the decoupled compact LayerWise DDP layout (the default; pass "
-                "--use-layer-wise-param-layout for the padded layout) requires "
-                "num_distributed_optimizer_instances == 1: the non-DistOpt LayerWise (Muon) buffers "
-                "only all-reduce within a single optimizer instance, so partial DistOpt (>1 "
-                "instance) would under-reduce Muon gradients across the full data-parallel domain."
-            )
-        else:
-            assert not getattr(
-                args, 'fp4_param_gather', False
-            ), "Padded LayerWise parameter layout does not support FP4 parameter gather."
-            if args.fp8_param_gather:
-                # Main's padded MXFP8 path stages masters through the BF16 grad buffer
-                # before the fixed-size gather. Other recipes still use dev's compact path.
-                assert args.fp8_recipe == 'mxfp8', (
-                    "Padded LayerWise parameter layout supports FP8 parameter gather only "
-                    "with fp8_recipe='mxfp8'; use the compact layout for blockwise FP8."
-                )
-                assert args.reuse_grad_buf_for_mxfp8_param_ag, (
-                    "Padded LayerWise MXFP8 parameter gather requires "
-                    "--reuse-grad-buf-for-mxfp8-param-ag."
-                )
-
     # Make sure all functionality that requires Gloo process groups is disabled.
     if not args.use_gloo_process_groups:
         if args.use_distributed_optimizer and args.optimizer in ('sgd', 'adam'):
@@ -2029,25 +1986,18 @@ def validate_args(args, defaults={}):
                     not args.distrib_optim_fully_reshardable_mem_efficient
                 ), '--distrib-optim-fully-reshardable-mem-efficient requires -enable-gloo-process-groups'
 
-        # Other optimizers (e.g. Muon) with the distributed optimizer take the layer-wise path,
-        # which builds a separate DistributedOptimizer for their non-matrix parameters unless
-        # --no-use-layer-wise-param-layout is set. Its memory-efficient fully reshardable save
-        # gathers over Gloo as well. The optimizer resolution above has already moved such
-        # runs from use_distributed_optimizer to use_layer_wise_distributed_optimizer.
+        # The layer-wise path (other optimizers such as Muon with the distributed optimizer)
+        # builds a separate DistributedOptimizer for their non-matrix parameters; its
+        # memory-efficient fully reshardable save gathers over Gloo as well. The optimizer
+        # resolution above already moved such runs to use_layer_wise_distributed_optimizer.
         if (
-            args.optimizer not in ('sgd', 'adam')
-            and (
-                args.use_distributed_optimizer
-                or getattr(args, 'use_layer_wise_distributed_optimizer', False)
-                or args.optimizer == 'dist_muon'
-            )
-            and getattr(args, 'use_layer_wise_param_layout', True)
-            and args.dist_ckpt_optim_fully_reshardable
+            args.dist_ckpt_optim_fully_reshardable
+            and (args.use_distributed_optimizer or will_be_layer_wise)
         ):
+            # The scalar DistributedOptimizer in both LayerWise layouts also gathers over Gloo.
             assert not args.distrib_optim_fully_reshardable_mem_efficient, (
-                '--distrib-optim-fully-reshardable-mem-efficient needs Gloo process groups for '
-                'the DistributedOptimizer of the layer-wise optimizer. Drop '
-                '--disable-gloo-process-groups or pass --no-use-layer-wise-param-layout.'
+                '--distrib-optim-fully-reshardable-mem-efficient requires Gloo process groups. '
+                'Drop --disable-gloo-process-groups.'
             )
 
     if args.fake_process_group:
@@ -4254,13 +4204,15 @@ def _add_distributed_args(parser):
         help="Overlap outer-DP and inner-DP gradient reductions with Megatron-FSDP v2.",
     )
     group.add_argument(
-        '--no-use-layer-wise-param-layout',
-        action='store_false',
-        dest='use_layer_wise_param_layout',
-        default=False,
-        help='Use the compact decoupled LayerWise parameter layout (the default). '
-        'Muon parameters use compact LayerWise buffers while other parameters remain in '
-        'the sibling optimizer. --use-layer-wise-param-layout selects the padded layout.',
+        '--layer-wise-param-layout',
+        type=str,
+        default='padded',
+        choices=LAYER_WISE_PARAM_LAYOUTS,
+        help='Layout of LayerWise-managed parameters. padded (default) uses equal-size shards '
+        'and reduce-scatters gradients. compact removes shard padding, all-reduces gradients '
+        'and gathers whole parameters from their owners. Blockwise FP8 parameter gather and '
+        'Muon chunked optimizer-state offload require compact. Both layouts load the same '
+        'torch_dist optimizer checkpoints.',
     )
     group.add_argument(
         '--use-nccl-ub',
@@ -4450,21 +4402,6 @@ def _add_distributed_args(parser):
         default=None,
         help="Pad packed THD inputs to a CP-local multiple or 'max'. "
         "MXFP8 additionally aligns to 32 tokens after SP sharding.",
-    )
-    group.add_argument(
-        '--use-layer-wise-param-layout',
-        action='store_true',
-        dest='use_layer_wise_param_layout',
-        default=False,
-        help='Opt INTO the padded shard-aligned LayerWise param layout. The default is the compact '
-        'decoupled layout, where LayerWise (Muon 2D) buffers use a no-padding DDP layout and locally '
-        'disable DistributedOptimizer (all-reduce grads + whole-param ping-pong + allgather_params), '
-        'while sibling buffers keep the byte-level DistributedOptimizer; this avoids the persistent '
-        'dp_size * max(shard_load) padding. The compact layout supports --fp8-param-gather (mxfp8 or '
-        'blockwise): the Muon buffers stay non-DistOpt and the param sync runs through the FP8-aware '
-        'allgather_params ping-pong path (stage fp32 master -> bf16, uneven all-gather, requantize '
-        'per rank); mxfp8 requires --reuse-grad-buf-for-mxfp8-param-ag. Pass this flag to restore the '
-        'padded layout (e.g. for bit-for-bit comparison; it uses a different bf16 reduction ordering).',
     )
     return parser
 
