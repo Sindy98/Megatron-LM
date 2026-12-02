@@ -18,9 +18,9 @@ from megatron.core.fp8_utils import get_fp8_context, is_mxfp8tensor
 from megatron.core.models.deepseek_v41.config import DeepSeekV41Config, EngramConfig
 from megatron.core.models.deepseek_v41.engram import Engram, EngramHasher
 from megatron.core.models.deepseek_v41.engram_hash import EngramLayout
-from megatron.core.models.engram import distributed_embedding as embedding_impl
-from megatron.core.models.engram import static_exchange
-from megatron.core.models.engram.distributed_embedding import (
+from megatron.core.models.deepseek_v41 import v41_distributed_embedding as embedding_impl
+from megatron.core.models.deepseek_v41 import v41_static_exchange as static_exchange
+from megatron.core.models.deepseek_v41.v41_distributed_embedding import (
     EngramRuntime,
     EPShardedMultiTableEmbedding,
     get_contiguous_row_range,

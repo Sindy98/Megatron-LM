@@ -14,7 +14,7 @@ from megatron.core.fp8_utils import get_fp8_context, is_first_last_bf16_layer
 from megatron.core.models.deepseek_v41 import engram_gate
 from megatron.core.models.deepseek_v41.engram_hash import EngramLayout, compute_hash_multipliers
 from megatron.core.models.deepseek_v41.engram_hash_kernels import fused_engram_hash
-from megatron.core.models.engram.distributed_embedding import EPShardedMultiTableEmbedding
+from megatron.core.models.deepseek_v41.v41_distributed_embedding import EPShardedMultiTableEmbedding
 from megatron.core.transformer.experimental_attention_variant.csa_utils.cp_utils import (
     exchange_cp_boundary_hidden,
 )

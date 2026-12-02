@@ -773,7 +773,7 @@ class StaticEngramLookup(torch.autograd.Function):
                 ctx.use_fused = use_fused
             if output_width is not None:
                 # Deferred: distributed_embedding imports this module.
-                from megatron.core.models.engram import distributed_embedding
+                from megatron.core.models.deepseek_v41 import v41_distributed_embedding as distributed_embedding
 
                 return distributed_embedding._mxfp8_lookup_activation(
                     returned, width, output_width, weight.dtype, needs_wgrad, inverse=inverse

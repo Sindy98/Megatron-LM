@@ -1146,7 +1146,7 @@ KERNELS: Tuple[KernelEntry, ...] = (
     ),
     KernelEntry(
         name="v41_engram_static_exchange",
-        sources=("megatron/core/models/engram/static_exchange.py",),
+        sources=("megatron/core/models/deepseek_v41/v41_static_exchange.py",),
         tests=(
             K + "test_engram_static_exchange.py",
             "tests/unit_tests/models/test_v41_engram_static.py",

@@ -26,7 +26,7 @@ from megatron.core.fp8_utils import (
     get_fp8_context,
     is_mxfp8tensor,
 )
-from megatron.core.models.engram.distributed_embedding import (
+from megatron.core.models.deepseek_v41.v41_distributed_embedding import (
     EPShardedMultiTableEmbedding,
     _mxfp8_lookup_activation,
     _mxfp8_pack_lookup,
@@ -106,7 +106,7 @@ def _config(**overrides):
 def test_engram_device_exchange_replays():
     """Striped transfers reuse both slots under competing stream work, byte for byte."""
     pytest.importorskip('nccl.core.device.cute', exc_type=ImportError)
-    from megatron.core.ops.engram import EngramDeviceTransport
+    from megatron.core.ops.engram_v41 import EngramDeviceTransport
 
     Utils.initialize_distributed()
     group = torch.distributed.group.WORLD

@@ -10,14 +10,14 @@ import pytest
 import torch
 import torch.distributed as dist
 
-from megatron.core.models.engram import distributed_embedding as embedding_impl
+from megatron.core.models.deepseek_v41 import v41_distributed_embedding as embedding_impl
 from tests.unit_tests.test_utilities import Utils
 
 
 @pytest.mark.parametrize("rows", [0, 1, 17])
 def test_engram_dynamic_dlpack_handles_empty_and_singleton_rows(rows):
     pytest.importorskip("nccl.core.device.cute", exc_type=ImportError)
-    from megatron.core.ops.engram import _rows_tensor
+    from megatron.core.ops.engram_v41 import _rows_tensor
 
     # PyTorch DLPack canonicalizes the first stride to 1 for a 0- or 1-row
     # matrix; flattening must accept those just like a normal request matrix.
@@ -66,7 +66,7 @@ def test_engram_window_range_includes_unaligned_storage(monkeypatch, storage_off
 def test_engram_table_window_refresh_is_collective(monkeypatch, change):
     """A change on one shard refreshes all windows and remote view metadata."""
     pytest.importorskip("nccl.core.device.cute", exc_type=ImportError)
-    from megatron.core.ops.engram import EngramDeviceTransport
+    from megatron.core.ops.engram_v41 import EngramDeviceTransport
 
     transport = EngramDeviceTransport.__new__(EngramDeviceTransport)
     transport.group, transport.size, transport.tables = object(), 2, {}
@@ -120,7 +120,7 @@ def test_engram_table_window_refresh_is_collective(monkeypatch, change):
 def test_engram_window_preparation_failure_is_collective(monkeypatch, failed_rank):
     """A bad allocation on one rank must not leave peers entering registration."""
     pytest.importorskip("nccl.core.device.cute", exc_type=ImportError)
-    from megatron.core.ops.engram import EngramDeviceTransport
+    from megatron.core.ops.engram_v41 import EngramDeviceTransport
 
     transport = EngramDeviceTransport.__new__(EngramDeviceTransport)
     transport.group, transport.size, transport.tables = object(), 2, {}
@@ -144,7 +144,7 @@ def test_engram_window_preparation_failure_is_collective(monkeypatch, failed_ran
 
 def test_engram_unsharded_transport_does_not_use_world(monkeypatch):
     pytest.importorskip("nccl.core.device.cute", exc_type=ImportError)
-    from megatron.core.ops.engram import EngramDeviceTransport
+    from megatron.core.ops.engram_v41 import EngramDeviceTransport
 
     def unexpected(*args):
         raise AssertionError("None denotes an unsharded table, not the default process group")
@@ -165,7 +165,7 @@ def test_engram_device_exchange_compiles(has_gin, remote_only, word_bytes):
     from cutlass.cute.runtime import make_fake_stream, make_fake_tensor
     from nccl.core.device.cute.runtime import make_fake_dev_comm, make_fake_window
 
-    from megatron.core.ops.engram import _exchange, _table_barrier
+    from megatron.core.ops.engram_v41 import _exchange, _table_barrier
 
     dtype = cutlass.Int32 if word_bytes == 4 else cutlass.Uint8
     result = cute.compile(
@@ -208,7 +208,7 @@ def test_engram_device_lookup_compiles(local_requests, data_bytes, scale_bytes):
     from cutlass.cute.runtime import make_fake_stream, make_fake_tensor
     from nccl.core.device.cute.runtime import make_fake_dev_comm, make_fake_window
 
-    from megatron.core.ops.engram import _lookup
+    from megatron.core.ops.engram_v41 import _lookup
 
     word_bytes = 4 if data_bytes % 4 == scale_bytes % 4 == 0 else 1
     dtype = cutlass.Int32 if word_bytes == 4 else cutlass.Uint8
@@ -250,7 +250,7 @@ def device_group():
 @pytest.mark.parametrize("stripes", [1, 8])
 def test_engram_device_exchange_reuses_slots(device_group, stripes):
     """Real kernels: skew, empty ranks, changes of dtype/row width, and replay."""
-    from megatron.core.ops.engram import EngramDeviceTransport
+    from megatron.core.ops.engram_v41 import EngramDeviceTransport
 
     transport = EngramDeviceTransport(device_group)
     rank, size = dist.get_rank(device_group), dist.get_world_size(device_group)
@@ -304,7 +304,7 @@ def test_engram_device_lookup_refreshes_one_shard(device_group, fp8_bytes, alloc
     """Read raw data/scales exactly, including offsets into shared allocations."""
     from nccl.core.interop import torch as nccl_torch
 
-    from megatron.core.ops.engram import EngramDeviceTransport
+    from megatron.core.ops.engram_v41 import EngramDeviceTransport
 
     rank, size = dist.get_rank(device_group), dist.get_world_size(device_group)
     transport = EngramDeviceTransport(device_group)

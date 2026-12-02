@@ -27,7 +27,7 @@ from megatron.core.fp8_utils import (
     dequantize_fp8_tensor,
     is_mxfp8tensor,
 )
-from megatron.core.models.engram.static_exchange import StaticEngramLookup, StaticLookupLayout
+from megatron.core.models.deepseek_v41.v41_static_exchange import StaticEngramLookup, StaticLookupLayout
 from megatron.core.ops._backends import require
 from megatron.core.transformer.module import MegatronModule
 from megatron.core.utils import (
@@ -386,7 +386,7 @@ class _EngramAllToAll:
         self.workspace_bytes = 64 * 1024**2
         self.device_transport = (
             require(
-                "megatron.core.ops.engram", "EngramDeviceTransport", needed_by="Engram symmetric"
+                "megatron.core.ops.engram_v41", "EngramDeviceTransport", needed_by="Engram symmetric"
             ).EngramDeviceTransport(group)
             if backend == "symmetric"
             else None

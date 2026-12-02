@@ -7,7 +7,7 @@ from types import SimpleNamespace
 import torch
 from torch import nn
 
-from megatron.core.models.engram.distributed_embedding import EngramRuntime
+from megatron.core.models.deepseek_v41.v41_distributed_embedding import EngramRuntime
 from megatron.core.models.hybrid.hybrid_model import HybridModel
 from megatron.core.packed_seq_params import PackedSeqParams
 from megatron.core.pipeline_parallel.pipeline_payload import TensorStatePayload

@@ -11,7 +11,7 @@ import torch
 
 from megatron.core.models.deepseek_v41.config import EngramConfig
 from megatron.core.models.deepseek_v41.model import DeepSeekV41Model
-from megatron.core.models.engram.distributed_embedding import EngramRuntime
+from megatron.core.models.deepseek_v41.v41_distributed_embedding import EngramRuntime
 from megatron.core.pipeline_parallel.typed_p2p_communication import create_pipeline_control_group
 from megatron.core.pipeline_parallel.utils import is_pp_first_stage, is_pp_last_stage
 from megatron.core.process_groups_config import create_row_parallel_groups

@@ -1145,7 +1145,7 @@ def test_engram_lookup_is_not_repeated_by_full_recompute(
 ):
     from megatron.core.models.deepseek_v41.config import EngramConfig
     from megatron.core.models.deepseek_v41.engram import Engram
-    from megatron.core.models.engram.distributed_embedding import EngramRuntime
+    from megatron.core.models.deepseek_v41.v41_distributed_embedding import EngramRuntime
     from tests.unit_tests.models.test_v41_engram import _hasher
 
     cfg, spec, groups = setup

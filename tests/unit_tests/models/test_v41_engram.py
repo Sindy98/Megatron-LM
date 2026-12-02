@@ -28,8 +28,8 @@ from megatron.core.fp8_utils import (
 from megatron.core.models.deepseek_v41.config import EngramConfig
 from megatron.core.models.deepseek_v41.engram import Engram, EngramHasher
 from megatron.core.models.deepseek_v41.engram_hash import EngramLayout
-from megatron.core.models.engram import distributed_embedding as embedding_impl
-from megatron.core.models.engram.distributed_embedding import EPShardedMultiTableEmbedding
+from megatron.core.models.deepseek_v41 import v41_distributed_embedding as embedding_impl
+from megatron.core.models.deepseek_v41.v41_distributed_embedding import EPShardedMultiTableEmbedding
 from megatron.core.optimizer import (
     OptimizerConfig,
     _get_param_groups,

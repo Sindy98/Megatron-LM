@@ -14,11 +14,11 @@ import pytest
 import torch
 
 from megatron.core.models.deepseek_v41.engram_hash import EngramLayout
-from megatron.core.models.engram.distributed_embedding import (
+from megatron.core.models.deepseek_v41.v41_distributed_embedding import (
     EPShardedMultiTableEmbedding,
     get_contiguous_row_range,
 )
-from megatron.core.models.engram.static_exchange import (
+from megatron.core.models.deepseek_v41.v41_static_exchange import (
     HAVE_TRITON,
     SENTINEL,
     StaticLookupLayout,
