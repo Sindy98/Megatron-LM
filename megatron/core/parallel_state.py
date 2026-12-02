@@ -4,6 +4,7 @@
 
 import logging
 import os
+import sys
 import warnings
 from datetime import timedelta
 from typing import Callable, Dict, List, Optional, Sequence
@@ -2630,6 +2631,24 @@ def destroy_model_parallel():
         nccl_ep_finalize()
     except Exception:  # finalize must never block teardown
         pass
+
+    # Abort the Engram symmetric transports that are still open before their row groups go.
+    try:
+        engram_symmetric_lookup = sys.modules.get("megatron.core.models.engram.symmetric_lookup")
+        if engram_symmetric_lookup is not None:
+            engram_symmetric_lookup.close_engram_transports()
+    except Exception:
+        logger.warning(
+            "Failed to close the Engram symmetric transports during teardown", exc_info=True
+        )
+
+    # Forget the Engram table groups and flags that initialize_engram_parallel_state cached.
+    try:
+        engram_table_sharding = sys.modules.get("megatron.core.models.engram.table_sharding")
+        if engram_table_sharding is not None:
+            engram_table_sharding.clear_engram_parallel_state()
+    except Exception:
+        logger.warning("Failed to clear the Engram parallel state during teardown", exc_info=True)
 
     global _MODEL_PARALLEL_GROUP
     _MODEL_PARALLEL_GROUP = None

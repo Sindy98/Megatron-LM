@@ -16,6 +16,7 @@ from torch.distributed import _coalescing_manager
 import megatron.core.nccl_allocator as nccl_allocator
 from megatron.core import parallel_state
 from megatron.core.process_groups_config import (
+    IMPLICIT_PARAMETER_DOMAINS,
     ProcessGroupCollection,
     get_parameter_parallel_domain,
 )
@@ -281,6 +282,17 @@ def _layerwise_copy_back_gathered_params(bucket, local_rank: int) -> None:
                     model_param.data.copy_(value)
 
 
+class _CompletedCollectiveHandle:
+    """Handle of a collective that was skipped because it is the identity.
+
+    Stands in for an asynchronous handle so that the finish_* methods, which wait on the handle
+    and then run their post-processing, behave as after a real collective.
+    """
+
+    def wait(self):
+        """Return at once: nothing was launched."""
+
+
 class _ParamAndGradBucketGroup:
     """
     Put multiple buckets into a group so that their communications can be aggregated together.
@@ -295,6 +307,11 @@ class _ParamAndGradBucketGroup:
             optimizer, data_parallel_group if not.
         collective_group_size: World size using the intra data-parallel group.
     """
+
+    # Set by DistributedDataParallel for the bucket groups of an extra parameter domain whose
+    # collective group has a single rank. Their reductions and all-gathers are identities, so
+    # they are skipped and the group never initializes a communicator.
+    collectives_are_identity = False
 
     def __init__(
         self,
@@ -619,6 +636,14 @@ class _ParamAndGradBucketGroup:
             else:
                 self._finalize_layerwise_param_sync()
                 self.param_gather_handle = None
+        elif self.collectives_are_identity:
+            # This rank's shard is the whole bucket, so the all-gather is the identity. Keep
+            # only the MXFP8 staging that feeds it. When overlapping, a completed handle makes
+            # finish_param_sync run the post-all-gather processing as after a real gather.
+            if self.ddp_config.reuse_grad_buf_for_mxfp8_param_ag:
+                for bucket in self.buckets:
+                    bucket._stage_layerwise_mxfp8_params(bucket.param_data, 0)
+            self.param_gather_handle = _CompletedCollectiveHandle() if async_op else None
         else:
             # Standard distributed optimizer path: use _coalescing_manager.
             # all_gather_into_tensor writes directly into a contiguous output buffer and
@@ -783,6 +808,11 @@ class _ParamAndGradBucketGroup:
             self.ddp_config.overlap_grad_reduce
             and self.ddp_config.num_distributed_optimizer_instances == 1
         )
+        if self.collectives_are_identity:
+            # A single rank holds every replica, so the scaled gradients are already reduced.
+            # When overlapping, finish_grad_sync waits on the completed handle as usual.
+            self.grad_reduce_handle = _CompletedCollectiveHandle() if async_op else None
+            return
         if (
             self.ddp_config.num_distributed_optimizer_instances > 1
             and self.ddp_config.overlap_grad_reduce
@@ -2113,3 +2143,33 @@ def partition_buckets(
                 )
             )
         return bucket_groups
+
+
+def get_all_buffers(model_chunk) -> List[_ParamAndGradBuffer]:
+    """Return the buffers of every parameter domain of a DDP model chunk.
+
+    Dense buffers come first, then expert buffers, then those of each extra parameter domain.
+    Only DistributedDataParallel provides the ``all_buffers`` list. Any other chunk, including a
+    test double whose attributes are mocks, has no extra domain, so its ``buffers`` and
+    ``expert_parallel_buffers`` are read instead.
+    """
+    all_buffers = getattr(model_chunk, 'all_buffers', None)
+    if not isinstance(all_buffers, list):
+        all_buffers = model_chunk.buffers + model_chunk.expert_parallel_buffers
+    return all_buffers
+
+
+def get_all_bucket_groups(model_chunk) -> List[_ParamAndGradBucketGroup]:
+    """Return the bucket groups of every parameter domain of a DDP model chunk.
+
+    Dense bucket groups come first, then expert ones, then those of each extra parameter
+    domain. Only DistributedDataParallel provides the ``all_bucket_groups`` list; any other
+    chunk is read through ``bucket_groups`` and ``expert_parallel_bucket_groups``, a missing
+    list counting as empty (see ``get_all_buffers``).
+    """
+    all_bucket_groups = getattr(model_chunk, 'all_bucket_groups', None)
+    if not isinstance(all_bucket_groups, list):
+        all_bucket_groups = getattr(model_chunk, 'bucket_groups', []) + getattr(
+            model_chunk, 'expert_parallel_bucket_groups', []
+        )
+    return all_bucket_groups

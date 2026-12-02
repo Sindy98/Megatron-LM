@@ -49,6 +49,10 @@ class HyperConnectionHybridLayer(MegatronModule):
             return mixer.mamba_state_shapes_per_request()
         return None
 
+    def _inner_layer_owns_engram(self) -> bool:
+        """True when the wrapped layer carries an Engram memory, which this wrapper applies."""
+        return getattr(getattr(self, "inner_layer", None), "engram", None) is not None
+
     def _call_inner_layer(
         self,
         hidden_states: Tensor,
@@ -77,6 +81,7 @@ class HyperConnectionHybridLayer(MegatronModule):
                     if cross_layer_state is not None
                     else {}
                 ),
+                **({"skip_engram": True} if self._inner_layer_owns_engram() else {}),
             )
         else:
             # Mamba-like layers only consume the common HybridStack arguments.
@@ -193,6 +198,10 @@ class HyperConnectionHybridLayer(MegatronModule):
         cross_layer_state: CrossLayerState | None = None,
     ) -> Tuple[Tensor, Optional[Tensor]]:
         """Run the wrapped hybrid layer through one layer-boundary mHC update."""
+        if self._inner_layer_owns_engram():
+            hidden_states = self.inner_layer._maybe_apply_engram(
+                hidden_states, input_ids, packed_seq_params
+            )
         aggregated, h_res, h_post, residual = self.hyper_connection(
             hidden_states,
             mhc_recompute_manager=mhc_recompute_manager,

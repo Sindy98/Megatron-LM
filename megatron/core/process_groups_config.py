@@ -3,12 +3,15 @@
 """Dataclasses for organizing model parallelism and gradient communication process groups."""
 
 from dataclasses import dataclass, field, fields
+from datetime import timedelta
 from functools import partial
-from typing import Dict, List, Optional, Union
+from typing import Dict, List, Optional, Sequence, Tuple, Union
 
 import torch
 
 from megatron.core import parallel_state
+
+IMPLICIT_PARAMETER_DOMAINS = ('dense', 'expert')
 
 
 def get_parameter_parallel_domain(parameter) -> str:
@@ -26,54 +29,118 @@ def get_parameter_parallel_domain(parameter) -> str:
     )
 
 
-def create_row_parallel_groups(parent_group, shard_size: int, *, world_group, name: str):
-    """Collectively split disjoint parent groups into row shards and their replicas.
+def replica_group_shard(
+    parent_ranks: Sequence[int], replica_ranks: Sequence[int]
+) -> Tuple[int, int]:
+    """Return ``(o, n)`` for a replica group that is the strided slice ``parent[o::n]``.
 
-    All ranks in world_group call this once during construction, in the same
-    order. No module forward creates process groups. A parent's rank ordering
-    defines the [replica, row-shard] mesh, independently of expert parallelism.
+    ``create_row_parallel_groups`` builds replica groups this way: one per row shard ``o`` of the
+    ``n`` shards of the parent (a pipeline stage's dp_cp group). Data-parallel reduction and the
+    naming of a domain's optimizer both rely on it.
     """
-    if torch.distributed.get_world_size(world_group) != torch.distributed.get_world_size():
-        raise ValueError('Row parallel group construction requires all world ranks')
-    ranks = tuple(torch.distributed.get_process_group_ranks(parent_group))
-    backend = torch.distributed.get_backend(parent_group)
-    descriptions = [None] * torch.distributed.get_world_size(world_group)
-    torch.distributed.all_gather_object(
-        descriptions, (ranks, shard_size, backend, name), group=world_group
+    parent_ranks, replica_ranks = list(parent_ranks), list(replica_ranks)
+    num_shards = len(parent_ranks) // len(replica_ranks) if replica_ranks else 0
+    shard = (
+        parent_ranks.index(replica_ranks[0])
+        if replica_ranks and replica_ranks[0] in parent_ranks
+        else -1
     )
-    # Validate after the collective, so a malformed local configuration cannot
-    # leave the other ranks waiting in new_group/all_gather_object.
+    if not 0 <= shard < num_shards or parent_ranks[shard::num_shards] != replica_ranks:
+        raise ValueError(
+            f"Replica group {replica_ranks} is not a strided slice parent[o::n] of {parent_ranks}, "
+            "as create_row_parallel_groups builds it."
+        )
+    return shard, num_shards
+
+
+def create_row_parallel_groups(
+    parent_group: torch.distributed.ProcessGroup,
+    shard_size: int,
+    *,
+    world_group: Optional[torch.distributed.ProcessGroup],
+    name: str,
+    timeout: Optional[timedelta] = None,
+) -> Tuple[torch.distributed.ProcessGroup, torch.distributed.ProcessGroup, List[List[int]]]:
+    """Split parent groups into row-shard groups and the replica groups across them.
+
+    Each parent group (for example the dp_cp group of one pipeline stage) is read as a
+    [replica, row shard] mesh in its own rank order: with ``k = shard_size``, shard ``s`` holds
+    ``parent[s * k : (s + 1) * k]`` and replica ``o`` holds ``parent[o::k]``. A table whose
+    rows are sharded over a shard group is replicated over its replica group.
+
+    Returns:
+        Tuple of this rank's shard group, this rank's replica group, and the global ranks of
+        every shard group of every parent, in creation order.
+    """
+    world_size = torch.distributed.get_world_size()
+    if torch.distributed.get_world_size(world_group) != world_size:
+        raise ValueError(f"{name}: row-parallel groups must be created by all {world_size} ranks")
+    parent_ranks = tuple(torch.distributed.get_process_group_ranks(parent_group))
+    backend = torch.distributed.get_backend(parent_group)
+    descriptions = [None] * world_size
+    torch.distributed.all_gather_object(
+        descriptions, (parent_ranks, shard_size, backend, name), group=world_group
+    )
+
     if any(description[1:] != descriptions[0][1:] for description in descriptions):
-        raise ValueError('Row parallel size, backend and name must agree on all ranks')
+        raise ValueError(
+            f"{name}: shard size, backend and name must agree on all ranks, got "
+            f"{sorted({str(description[1:]) for description in descriptions})}"
+        )
     parents = sorted({description[0] for description in descriptions})
     if (
         type(shard_size) is not int
         or shard_size <= 0
         or any(len(parent) % shard_size for parent in parents)
     ):
-        raise ValueError(f'{name} parallel size must be a positive divisor of every parent group')
-    members = [member for parent in parents for member in parent]
-    if sorted(members) != list(range(torch.distributed.get_world_size())):
-        raise ValueError('Row parallel parent groups must partition all world ranks')
+        raise ValueError(
+            f"{name}: shard size {shard_size!r} must be a positive divisor of every parent "
+            f"group size, got sizes {sorted({len(parent) for parent in parents})}"
+        )
+    if sorted(rank for parent in parents for rank in parent) != list(range(world_size)):
+        raise ValueError(f"{name}: parent groups must partition all {world_size} ranks")
+
+    single_rank_pg_options = None
+    if backend == torch.distributed.Backend.NCCL:
+        single_rank_pg_options = torch.distributed.ProcessGroupNCCL.Options()
+        single_rank_pg_options.config.max_ctas = 1
+        single_rank_pg_options.config.min_ctas = 1
+
     rank = torch.distributed.get_rank()
     shard_group = replica_group = None
+    shard_ranks = []
     for parent in parents:
         for start in range(0, len(parent), shard_size):
-            members = list(parent[start : start + shard_size])
-            group = torch.distributed.new_group(
-                members, backend=backend, group_desc=f'{name}_SHARD'
-            )
-            if rank in members:
+            ranks = list(parent[start : start + shard_size])
+            shard_ranks.append(ranks)
+            if shard_size == len(parent):
+                group = parent_group
+            else:
+                group = parallel_state.create_group(
+                    ranks,
+                    timeout=timeout,
+                    backend=backend,
+                    pg_options=single_rank_pg_options if len(ranks) == 1 else None,
+                    group_desc=f"{name}_SHARD",
+                )
+            if rank in ranks:
                 shard_group = group
         for offset in range(shard_size):
-            members = list(parent[offset::shard_size])
-            group = torch.distributed.new_group(
-                members, backend=backend, group_desc=f'{name}_REPLICA'
-            )
-            if rank in members:
+            ranks = list(parent[offset::shard_size])
+            if shard_size == 1:
+                group = parent_group
+            else:
+                group = parallel_state.create_group(
+                    ranks,
+                    timeout=timeout,
+                    backend=backend,
+                    pg_options=single_rank_pg_options if len(ranks) == 1 else None,
+                    group_desc=f"{name}_REPLICA",
+                )
+            if rank in ranks:
                 replica_group = group
     assert shard_group is not None and replica_group is not None
-    return shard_group, replica_group
+    return shard_group, replica_group, shard_ranks
 
 
 class ProcessGroupHelperMeta(type):
@@ -262,7 +329,9 @@ class ProcessGroupCollection:
             return None
         raise AttributeError(f"'ProcessGroupCollection' object has no attribute '{name}'")
 
-    def get_parameter_replica_group(self, domain: str, *, partial: bool = False):
+    def get_parameter_replica_group(
+        self, domain: str, partial: bool = False
+    ) -> torch.distributed.ProcessGroup:
         """Return the group synchronizing copies of a parameter in this domain."""
         if domain == 'dense':
             return self.intra_dp_cp if partial and self.intra_dp_cp is not None else self.dp_cp
@@ -272,7 +341,10 @@ class ProcessGroupCollection:
             )
         groups = self.parameter_replica_groups or {}
         if domain not in groups:
-            raise ValueError(f'No replica process group registered for parameter domain {domain!r}')
+            raise ValueError(
+                f"No replica process group is registered for parameter domain {domain!r}; "
+                f"registered extra domains: {sorted(groups)}"
+            )
         return groups[domain]
 
     def __repr__(self):
@@ -718,6 +790,8 @@ class ProcessGroupCollection:
                     if ddp_config.use_distributed_optimizer
                     else None
                 ),
+                # Extra parameter domains are registered on a pg_collection by model builders.
+                'parameter_replica_groups': {},
             }
         else:
             # Use provided process group collection with validation and fallbacks
@@ -791,6 +865,11 @@ class ProcessGroupCollection:
             # GTP weight-shard groups (None when inactive); used to detect whether GTP is on.
             result['gtp_remat_group'] = getattr(pg_collection, 'gtp_remat', None)
             result['expt_gtp_remat_group'] = getattr(pg_collection, 'expt_gtp_remat', None)
+
+            # Replica groups of the extra parameter domains, if the model registered any.
+            result['parameter_replica_groups'] = dict(
+                getattr(pg_collection, 'parameter_replica_groups', None) or {}
+            )
 
             return result
 

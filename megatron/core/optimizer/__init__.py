@@ -41,8 +41,10 @@ from megatron.core.optimizer_param_scheduler import (
     param_group_override_to_tuple,
 )
 from megatron.core.process_groups_config import (
+    IMPLICIT_PARAMETER_DOMAINS,
     ProcessGroupCollection,
     get_parameter_parallel_domain,
+    replica_group_shard,
     resolve_gtp_remat_group,
 )
 from megatron.core.transformer.fsdp_dtensor_checkpoint import get_global_unique_param_name
@@ -128,12 +130,36 @@ def get_standard_config_overrides(config: OptimizerConfig) -> Dict[ParamKey, Par
 
     if config.decoupled_lr is not None:
         decoupled_lr_config: ParamGroupOverride = {"max_lr": config.decoupled_lr}
-        decoupled_param_key = ParamKey(attr="is_embedding_or_output_parameter")
+        embedding_or_output_not_engram = ParamWithNamePredicate(
+            name="embedding_or_output_not_engram",
+            fn=lambda param, _: getattr(param, "is_embedding_or_output_parameter", False)
+            and not getattr(param, "is_engram_embedding", False),
+        )
+        decoupled_param_key = ParamKey(with_name_predicate=embedding_or_output_not_engram)
         if config.decoupled_min_lr is not None:
             decoupled_lr_config["min_lr"] = config.decoupled_min_lr
         config_overrides[decoupled_param_key] = decoupled_lr_config
 
     return config_overrides
+
+
+def get_engram_config_overrides(
+    config: OptimizerConfig, lr_multiplier: float = 5.0, weight_decay: float = 0.0
+) -> Dict[ParamKey, ParamGroupOverride]:
+    """Give EP-sharded Engram table weights their own LR schedule and weight decay."""
+    if config.lr is None:
+        raise ValueError("Engram optimizer configuration requires a base maximum LR.")
+    if lr_multiplier <= 0:
+        raise ValueError("Engram embedding LR multiplier must be positive.")
+    if weight_decay < 0:
+        raise ValueError("Engram embedding weight decay must be nonnegative.")
+
+    override = ParamGroupOverride(
+        max_lr=config.lr * lr_multiplier, start_wd=weight_decay, end_wd=weight_decay, wd_mult=1.0
+    )
+    if config.min_lr is not None:
+        override["min_lr"] = config.min_lr * lr_multiplier
+    return {ParamKey(attr="is_engram_embedding"): override}
 
 
 def get_mup_config_overrides(
@@ -360,13 +386,14 @@ def _get_param_groups(
                 param_override = None
 
             domain = get_parameter_parallel_domain(param)
-            is_expert_parallel = domain == 'expert'
+            is_expert_parallel = domain != 'dense'
+            extra_domain = None if domain in IMPLICIT_PARAMETER_DOMAINS else domain
 
             # Create config_tuple that is hash-able, and has a consistent ordering of the keys.
             param_override_tuple: tuple[tuple[str, Any], ...] | None = (
                 param_group_override_to_tuple(param_override)
             )
-            key = (param_override_tuple, is_expert_parallel, domain)
+            key = (param_override_tuple, is_expert_parallel, extra_domain)
             if key not in params_map:
                 params_map[key] = []
             params_map[key].append(param)
@@ -385,8 +412,11 @@ def _get_param_groups(
     param_groups = []
     # Sort keys, None first; break equal-override ties by replica domain so PP
     # stages with different local parameters still build identical group order.
-    for key in sorted(params_key, key=lambda x: (x[0] is not None, x[0], x[1], x[2])):
-        param_override_tuple, is_expert_parallel, domain = key
+    for key in sorted(
+        params_key, key=lambda x: (x[0] is not None, x[0], x[1], (x[2] if len(x) > 2 else None) or '')
+    ):
+        param_override_tuple, is_expert_parallel = key[0], key[1]
+        extra_domain = key[2] if len(key) > 2 else None
         params = params_map[key] if key in params_map else []
         if param_override_tuple is None:
             param_override: ParamGroupOverride = {}
@@ -423,11 +453,60 @@ def _get_param_groups(
             **default_config,
             **param_override,  # keep **param_override last so that users can override other fields.
         }
-        if domain not in ('dense', 'expert'):
-            param_group['parallel_domain'] = domain
+        if extra_domain is not None:
+            param_group['parallel_domain'] = extra_domain
         param_groups.append(param_group)
 
     return param_groups
+
+
+def _get_extra_parameter_replica_groups(
+    model_chunks: List[MegatronModule],
+) -> Dict[str, torch.distributed.ProcessGroup]:
+    """Return the replica group of each extra parameter domain of the model chunks."""
+    replica_groups = getattr(model_chunks[0], 'parameter_replica_groups', None)
+    if not isinstance(replica_groups, dict):
+        replica_groups = {}
+    extra_replica_groups = {
+        domain: group
+        for domain, group in replica_groups.items()
+        if domain not in IMPLICIT_PARAMETER_DOMAINS
+    }
+    for model_chunk in model_chunks:
+        for name, param in model_chunk.named_parameters():
+            if not param.requires_grad:
+                continue
+            domain = get_parameter_parallel_domain(param)
+            if domain not in IMPLICIT_PARAMETER_DOMAINS and domain not in extra_replica_groups:
+                raise ValueError(
+                    f"Parameter {name} belongs to domain {domain!r}, which the model chunks do "
+                    "not register; extra parameter domains need DistributedDataParallel with "
+                    "the domain in pg_collection.parameter_replica_groups."
+                )
+    return extra_replica_groups
+
+
+def _get_extra_domain_buffers(
+    model_chunks: List[MegatronModule], domain: str
+) -> Dict[int, List[_ParamAndGradBuffer]]:
+    """Return each model chunk's buffers of an extra parameter domain, possibly empty."""
+    return {
+        model_chunk_idx: model_chunk.buffers_by_domain[domain]
+        for model_chunk_idx, model_chunk in enumerate(model_chunks)
+    }
+
+
+def _extra_domain_optimizer_index(
+    mp_group: torch.distributed.ProcessGroup,
+    dp_cp_group: torch.distributed.ProcessGroup,
+    replica_group: torch.distributed.ProcessGroup,
+) -> int:
+    """Index that names an extra domain's DistributedOptimizer in its checkpoint keys."""
+    shard, num_shards = replica_group_shard(
+        torch.distributed.get_process_group_ranks(dp_cp_group),
+        torch.distributed.get_process_group_ranks(replica_group),
+    )
+    return get_pg_rank(mp_group) * num_shards + shard
 
 
 def _get_param_groups_and_buffers(
@@ -783,6 +862,7 @@ def _get_megatron_emerging_optimizer(
     config_overrides: dict[ParamKey, Any] | None = None,
     pg_collection: ProcessGroupCollection | None = None,
     param_group_process_group: torch.distributed.ProcessGroup | None = None,
+    use_gloo_process_groups: bool = False,
 ) -> MegatronOptimizer:
     """Build an emerging optimizer (e.g. Muon) for the given model chunks.
 
@@ -967,26 +1047,30 @@ def _get_megatron_emerging_optimizer(
                 override['optimizer'] = config.muon_scalar_optimizer
     config_overrides.update(default_param_overrides)
 
+    # Sinkhorn is a companion matrix optimizer, not a scalar fallback: its row/column
+    # normalizations require the same whole-parameter ownership as Muon.
+    matrix_optimizer_names = {eopt_name}
+    if config.muon_use_sinkhorn:
+        matrix_optimizer_names.add('sinkhorn')
+
     # Build param groups and bucket by (optimizer_name, is_expert_parallel).
     # Layer-wise distributed optimizer handles expert params internally so we skip that split.
     all_param_groups = _get_param_groups(
         model_chunks, config, config_overrides, param_group_process_group
     )
     grouped_param_groups = defaultdict(list)
+    extra_replica_groups = _get_extra_parameter_replica_groups(model_chunks)
+    extra_domain_param_groups = {domain: defaultdict(list) for domain in extra_replica_groups}
     for group in all_param_groups:
         opt_name = group.get('optimizer', eopt_name)
-        domain = get_parameter_parallel_domain(group)
-        # Matrix optimizers share the LayerWise owner assignment; scalar fallbacks
-        # need one DistributedOptimizer per replica domain.
-        if use_layer_wise and opt_name in (eopt_name, 'sinkhorn'):
-            domain = 'dense'
-        grouped_param_groups[(opt_name, domain)].append(group)
-
-    # Sinkhorn is a companion matrix optimizer, not a scalar fallback: its row/column
-    # normalizations require the same whole-parameter ownership as Muon.
-    matrix_optimizer_names = {eopt_name}
-    if config.muon_use_sinkhorn:
-        matrix_optimizer_names.add('sinkhorn')
+        if 'parallel_domain' in group:
+            # Sinkhorn companion matrix optimizer (#7224) stays in LayerWise; scalar fallbacks
+            # and Muon-routed checks go through the extra-domain path (#9508).
+            if not (use_layer_wise and opt_name == 'sinkhorn'):
+                extra_domain_param_groups[group['parallel_domain']][opt_name].append(group)
+                continue
+        is_expert = group['is_expert_parallel'] and not use_layer_wise
+        grouped_param_groups[(opt_name, is_expert)].append(group)
 
     # Set up DistOpt process groups + filtered buffers once, only if we'll
     # construct a DistributedOptimizer for non-Muon groups in layer-wise mode.
@@ -998,6 +1082,7 @@ def _get_megatron_emerging_optimizer(
     )
     distopt_process_groups = None
     distopt_per_model_buffers = None
+    distopt_per_model_expert_buffers = None
     use_separate_distributed_optimizer = ddp_uses_distributed_optimizer and use_layer_wise
     if use_separate_distributed_optimizer:
         ddp_config = model_chunks[0].ddp_config
@@ -1006,29 +1091,56 @@ def _get_megatron_emerging_optimizer(
             "num_distributed_optimizer_instances > 1: distributed_optimizer_instance_id "
             "is hardcoded to 0 in this path."
         )
-    if use_separate_distributed_optimizer and any(
-        # Scalar fallbacks (Adam/Lion) can use byte-level sharding.
-        opt_name not in matrix_optimizer_names
-        for (opt_name, _), groups in grouped_param_groups.items()
-        if groups
-    ):
-        # ``setup_process_groups_for_optimizer`` rejects Gloo groups whenever
-        # an explicit ``pg_collection`` is supplied, so the only legal value
-        # here is False.
-        distopt_process_groups = ProcessGroupCollection.setup_process_groups_for_optimizer(
-            pg_collection, model_chunks, use_gloo_process_groups=False
+    if extra_replica_groups and not use_separate_distributed_optimizer:
+        raise ValueError(
+            "Extra parameter domains with an emerging optimizer require the layer-wise "
+            "optimizer and DistributedDataParallel with use_distributed_optimizer=True."
         )
+    for domain, groups_by_optimizer in extra_domain_param_groups.items():
+        if eopt_name in groups_by_optimizer:
+            raise ValueError(
+                f"Parameters of domain {domain!r} are routed to {eopt_name}, whose layer-wise "
+                "optimizer cannot manage them; route them to the scalar optimizer."
+            )
+    if use_separate_distributed_optimizer and (
+        any(
+            # Scalar fallbacks (Adam/Lion) can use byte-level sharding.
+            opt_name not in matrix_optimizer_names
+            for (opt_name, _), groups in grouped_param_groups.items()
+            if groups
+        )
+        or any(extra_domain_param_groups.values())
+    ):
+        distopt_process_groups = ProcessGroupCollection.setup_process_groups_for_optimizer(
+            pg_collection,
+            model_chunks,
+            use_gloo_process_groups=use_gloo_process_groups and pg_collection is None,
+        )
+        distopt_per_model_buffers = {}
+        distopt_per_model_expert_buffers = {}
+        for model_chunk_idx, model_chunk in enumerate(model_chunks):
+            for buffer_attr, dest in (
+                ('buffers', distopt_per_model_buffers),
+                ('expert_parallel_buffers', distopt_per_model_expert_buffers),
+            ):
+                non_layer_wise_buffers = [
+                    buffer
+                    for buffer in getattr(model_chunk, buffer_attr, [])
+                    if buffer.params
+                    and not getattr(buffer.params[0], 'is_managed_by_layer_wise_optimizer', False)
+                ]
+                if non_layer_wise_buffers:
+                    dest[model_chunk_idx] = non_layer_wise_buffers
 
     # Build an optimizer for each (optimizer_name, is_expert) bucket and combine.
     # In layer-wise mode, Muon and Sinkhorn groups feed into LayerWise; scalar
     # fallbacks use a separate DistributedOptimizer with byte-level sharding.
     results = []
     layer_wise_base_results = []  # (raw_optimizer, init_state_fn) feeding LayerWise.
-    for (opt_name, domain), groups in grouped_param_groups.items():
+    for (opt_name, is_expert), groups in grouped_param_groups.items():
         if not groups:
             continue
 
-        is_expert = domain == 'expert'
         model_parallel_group = pg_collection.tp_ep_pp if is_expert else pg_collection.mp
 
         # The primary optimizer and Sinkhorn use whole matrices. Scalar optimizers that
@@ -1059,43 +1171,48 @@ def _get_megatron_emerging_optimizer(
             fallback_config = copy.copy(config)
             fallback_config.optimizer = opt_name
             if use_separate_distributed_optimizer:
-                replica_group = pg_collection.get_parameter_replica_group(domain)
-                distopt_per_model_buffers = {
-                    i: [
-                        buffer
-                        for buffer in chunk.buffers_by_domain.get(domain, [])
-                        if buffer.params
-                        and not getattr(
-                            buffer.params[0], 'is_managed_by_layer_wise_optimizer', False
-                        )
-                    ]
-                    for i, chunk in enumerate(model_chunks)
-                }
                 fallback_config.use_distributed_optimizer = True
-                result = _get_megatron_optimizer_based_on_param_groups(
-                    config=fallback_config,
-                    model_chunks=model_chunks,
-                    param_groups=groups,
-                    per_model_buffers=distopt_per_model_buffers,
-                    model_parallel_group=distopt_process_groups['mp_group'],
-                    data_parallel_group=replica_group,
-                    data_parallel_group_gloo=None,
-                    data_parallel_group_idx=(
-                        get_pg_rank(distopt_process_groups['mp_group'])
-                        if domain == 'dense'
-                        else torch.distributed.get_global_rank(replica_group, 0)
+                partitions = (
+                    (
+                        [g for g in groups if not g['is_expert_parallel']],
+                        distopt_per_model_buffers,
+                        distopt_process_groups['mp_group'],
+                        distopt_process_groups['intra_dp_cp_group'],
+                        distopt_process_groups['intra_dp_cp_group_gloo'],
                     ),
-                    intra_dist_opt_group=distopt_process_groups['intra_dist_opt_group'],
-                    distributed_optimizer_instance_id=0,
-                    pg_collection=pg_collection,
-                    skip_megatron_wrapping=False,
+                    (
+                        [g for g in groups if g['is_expert_parallel']],
+                        distopt_per_model_expert_buffers,
+                        distopt_process_groups['expt_tp_pp_with_egtp_remat_group'],
+                        distopt_process_groups['intra_expt_dp_group'],
+                        distopt_process_groups['intra_expt_dp_group_gloo'],
+                    ),
                 )
-                # TODO(deyuf): ChainedOptimizer currently asserts all sub-optimizers
-                # share the same config. Reset to the top-level config so the
-                # assertion holds when DistOpt+LayerWise are chained.
-                if hasattr(result, 'config'):
-                    result.config = config
-                results.append(result)
+                for sub_groups, sub_buffers, sub_mp, sub_dp, sub_dp_gloo in partitions:
+                    if not sub_groups:
+                        continue
+                    assert sub_buffers or not any(g['params'] for g in sub_groups), (
+                        "A non-emerging param group needs a DDP buffer that the layer-wise "
+                        "optimizer does not own, but none was found. Check the "
+                        "``is_managed_by_layer_wise_optimizer`` tagging."
+                    )
+                    result = _get_megatron_optimizer_based_on_param_groups(
+                        config=fallback_config,
+                        model_chunks=model_chunks,
+                        param_groups=sub_groups,
+                        per_model_buffers=sub_buffers,
+                        model_parallel_group=sub_mp,
+                        data_parallel_group=sub_dp,
+                        data_parallel_group_gloo=sub_dp_gloo,
+                        data_parallel_group_idx=get_pg_rank(sub_mp),
+                        intra_dist_opt_group=distopt_process_groups['intra_dist_opt_group'],
+                        distributed_optimizer_instance_id=0,
+                        pg_collection=pg_collection,
+                        skip_megatron_wrapping=False,
+                    )
+                    if hasattr(result, 'config'):
+                        result.config = config
+                    results.append(result)
             else:
                 # Legacy ping-pong layer-wise path (use_layer_wise=True) or the
                 # non-layer-wise standard chain: keep ``use_distributed_optimizer``
@@ -1117,6 +1234,36 @@ def _get_megatron_emerging_optimizer(
                     if hasattr(result, 'config'):
                         result.config = config
                     results.append(result)
+
+    # One DistributedOptimizer per extra parameter domain (and scalar optimizer), over the
+    # domain's replica group. They follow LayerWise and the dense and expert fallbacks.
+    for domain, groups_by_optimizer in extra_domain_param_groups.items():
+        replica_group = extra_replica_groups[domain]
+        for opt_name, groups in groups_by_optimizer.items():
+            fallback_config = copy.copy(config)
+            fallback_config.optimizer = opt_name
+            fallback_config.use_distributed_optimizer = True
+            result = _get_megatron_optimizer_based_on_param_groups(
+                config=fallback_config,
+                model_chunks=model_chunks,
+                param_groups=groups,
+                per_model_buffers=_get_extra_domain_buffers(model_chunks, domain),
+                model_parallel_group=distopt_process_groups['mp_group'],
+                data_parallel_group=replica_group,
+                data_parallel_group_gloo=None,
+                data_parallel_group_idx=_extra_domain_optimizer_index(
+                    distopt_process_groups['mp_group'],
+                    distopt_process_groups['dp_cp_group'],
+                    replica_group,
+                ),
+                intra_dist_opt_group=distopt_process_groups['intra_dist_opt_group'],
+                distributed_optimizer_instance_id=0,
+                pg_collection=pg_collection,
+                skip_megatron_wrapping=False,
+            )
+            if hasattr(result, 'config'):
+                result.config = config
+            results.append(result)
 
     if use_layer_wise:
         log_single_rank(
@@ -1226,6 +1373,7 @@ def get_megatron_optimizer(
             config_overrides=config_overrides,
             pg_collection=pg_collection,
             param_group_process_group=param_group_process_group,
+            use_gloo_process_groups=use_gloo_process_groups,
         )
         _clear_high_precision_initializers(model_chunks)
         return optimizer
@@ -1239,6 +1387,27 @@ def get_megatron_optimizer(
         raise ValueError(
             "--use-precision-aware-optimizer only supported with distributed optimizer"
         )
+
+    # Each extra parameter domain gets a DistributedOptimizer over its replica group.
+    extra_replica_groups = _get_extra_parameter_replica_groups(model_chunks)
+    if extra_replica_groups:
+        if (
+            is_mfsdp_v2
+            or model_chunks[0].ddp_config.use_megatron_fsdp
+            or not config.use_distributed_optimizer
+        ):
+            raise ValueError(
+                "Extra parameter domains require DistributedDataParallel with the distributed "
+                "optimizer."
+            )
+        if config.overlap_param_gather_with_optimizer_step:
+            raise ValueError(
+                "Extra parameter domains do not support overlap_param_gather_with_optimizer_step."
+            )
+        if model_chunks[0].ddp_config.num_distributed_optimizer_instances != 1:
+            raise ValueError(
+                "Extra parameter domains require num_distributed_optimizer_instances == 1."
+            )
 
     # Separate out first model chunk if overlapping param AG with optimizer step.
     if config.overlap_param_gather_with_optimizer_step:
@@ -1402,49 +1571,12 @@ def get_megatron_optimizer(
         )
         model_chunk_offset += 1
 
-    for domain, replica_group in (
-        getattr(pg_collection, 'parameter_replica_groups', None) or {}
-    ).items():
-        if not config.use_distributed_optimizer:
-            raise ValueError('Additional parameter domains require a distributed optimizer')
-        param_groups = [
-            group
-            for group in _get_param_groups(
-                model_chunks, config, config_overrides, param_group_process_group
-            )
-            if get_parameter_parallel_domain(group) == domain
-        ]
-        buffers = {
-            i: chunk.buffers_by_domain.get(domain, []) for i, chunk in enumerate(model_chunks)
-        }
-        if dump_param_to_param_group_map is not None:
-            for param_group in param_groups:
-                for param in param_group['params']:
-                    param_name = get_global_unique_param_name(model_chunks, param)
-                    param_to_param_group[param_name] = param_group_id
-                param_group_id += 1
-        optimizers.append(
-            _get_megatron_optimizer_based_on_param_groups(
-                config=config,
-                model_chunks=model_chunks,
-                param_groups=param_groups,
-                per_model_buffers=buffers,
-                model_parallel_group=mp_group,
-                data_parallel_group=replica_group,
-                data_parallel_group_gloo=None,
-                data_parallel_group_idx=torch.distributed.get_global_rank(replica_group, 0),
-                intra_dist_opt_group=intra_dist_opt_group,
-                distributed_optimizer_instance_id=0,
-                pg_collection=pg_collection,
-            )
-        )
-
     moe_param_groups, moe_buffers = _get_param_groups_and_buffers(
         model_chunks,
         model_chunk_offset=0,
         config=config,
         config_overrides=config_overrides,
-        filter_fn=lambda g: g['is_expert_parallel'],
+        filter_fn=lambda g: get_parameter_parallel_domain(g) == 'expert',
         buffer_name='expert_parallel_buffers',
         process_group=param_group_process_group,
     )
@@ -1477,6 +1609,44 @@ def get_megatron_optimizer(
                 pg_collection=pg_collection,
             )
         )
+
+    # The DistributedOptimizers of the extra domains come last, so the dense and MoE ones keep
+    # their chain positions.
+    if extra_replica_groups:
+        all_param_groups = _get_param_groups(
+            model_chunks, config, config_overrides, param_group_process_group
+        )
+        for domain, replica_group in extra_replica_groups.items():
+            domain_param_groups = [
+                group
+                for group in all_param_groups
+                if get_parameter_parallel_domain(group) == domain
+            ]
+            if not domain_param_groups:
+                continue
+            if dump_param_to_param_group_map is not None:
+                for param_group in domain_param_groups:
+                    for param in param_group['params']:
+                        param_name = get_global_unique_param_name(model_chunks, param)
+                        param_to_param_group[param_name] = param_group_id
+                    param_group_id += 1
+            optimizers.append(
+                _get_megatron_optimizer_based_on_param_groups(
+                    config=config,
+                    model_chunks=model_chunks,
+                    param_groups=domain_param_groups,
+                    per_model_buffers=_get_extra_domain_buffers(model_chunks, domain),
+                    model_parallel_group=mp_group,
+                    data_parallel_group=replica_group,
+                    data_parallel_group_gloo=None,
+                    data_parallel_group_idx=_extra_domain_optimizer_index(
+                        mp_group, dp_cp_group, replica_group
+                    ),
+                    intra_dist_opt_group=intra_dist_opt_group,
+                    distributed_optimizer_instance_id=0,
+                    pg_collection=pg_collection,
+                )
+            )
 
     if dump_param_to_param_group_map is not None:
         torch.distributed.checkpoint.save(

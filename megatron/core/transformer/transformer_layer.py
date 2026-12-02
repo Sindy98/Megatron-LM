@@ -323,6 +323,9 @@ class TransformerLayerSubmodules:
     # Mapping for sharded tensor keys to be applied in `sharded_state_dict` method
     sharded_state_dict_keys_map: Dict[str, str] = field(default_factory=dict)
 
+    # Keep extension points after the established positional fields for backward compatibility.
+    engram: Union[ModuleSpec, type] = IdentityOp
+
 
 class BaseTransformerLayer(ABC):
     """A common parent class for `TransformerLayer` like implementations.
@@ -410,6 +413,22 @@ class TransformerLayer(GraphableMegatronModule, BaseTransformerLayer, TwoStageAt
             )
         self.hidden_dropout = config.hidden_dropout if hidden_dropout is None else hidden_dropout
         self.is_mtp_layer = is_mtp_layer
+
+        self.engram = None
+        if submodules.engram is not IdentityOp and not is_mtp_layer:
+            if not isinstance(submodules.engram, ModuleSpec):
+                raise TypeError("The Engram composition point must be a ModuleSpec or IdentityOp.")
+            engram_spec = submodules.engram
+            engram_config = engram_spec.params.get("engram_config")
+            if engram_config is None:
+                raise ValueError("The Engram ModuleSpec must provide engram_config.")
+            if self.layer_number in engram_config.layer_ids:
+                self.engram = build_module(
+                    engram_spec,
+                    config=self.config,
+                    layer_number=self.layer_number,
+                    pg_collection=pg_collection,
+                )
 
         # [Module 1: Input Layernorm] Optional Layernorm on the input data
         # TODO: add pytorch only layernorm
@@ -810,6 +829,7 @@ class TransformerLayer(GraphableMegatronModule, BaseTransformerLayer, TwoStageAt
         inference_params: Optional[Any] = None,
         cross_layer_state: CrossLayerState | None = None,
         mhc_state: SinglePassMHCState | None = None,
+        skip_engram: bool = False,
     ):
         """
         Perform a forward pass through the attention layer and the layernorms before and after
@@ -844,6 +864,8 @@ class TransformerLayer(GraphableMegatronModule, BaseTransformerLayer, TwoStageAt
                 otherwise None.
         """
         inference_context = deprecate_inference_params(inference_context, inference_params)
+        if not skip_engram:
+            hidden_states = self._maybe_apply_engram(hidden_states, input_ids, packed_seq_params)
         if padding_mask is not None and self._padding_mask_shape_seen is None:
             # Whole-layer batch-first mask shape, taken before MLP chunking splits the mask, so TE
             # CUDA graph capture reserves (and replay passes) a mask of the layer's input shape.
@@ -911,6 +933,10 @@ class TransformerLayer(GraphableMegatronModule, BaseTransformerLayer, TwoStageAt
     ):
         """Run the training path through pre-attention and core attention."""
         assert self.supports_two_stage_attention()
+        assert getattr(self, "engram", None) is None, (
+            "Engram is not wired into the two-stage attention path (shortcut MoE blocks). "
+            "Running it here would silently drop the Engram residual."
+        )
 
         input_layernorm_output, residual, attn_state = self._run_input_layernorm(
             hidden_states, residual_stream_recompute_context=residual_stream_recompute_context
@@ -941,6 +967,10 @@ class TransformerLayer(GraphableMegatronModule, BaseTransformerLayer, TwoStageAt
     ):
         """Run the training path after core attention."""
         assert self.supports_two_stage_attention()
+        assert getattr(self, "engram", None) is None, (
+            "Engram is not wired into the two-stage attention path (shortcut MoE blocks). "
+            "Running it here would silently drop the Engram residual."
+        )
 
         attention_output_with_bias = self.self_attention.forward_post_core_attn(
             attention_intermediate
@@ -1155,6 +1185,13 @@ class TransformerLayer(GraphableMegatronModule, BaseTransformerLayer, TwoStageAt
 
         return hidden_states, context
 
+    def _maybe_apply_engram(self, hidden_states, input_ids, packed_seq_params=None):
+        """Add the Engram residual for the layers that carry an Engram module."""
+        engram = getattr(self, "engram", None)
+        if engram is None:
+            return hidden_states
+        return engram(hidden_states, input_ids, packed_seq_params, add_to_hidden_states=True)
+
     @copy_signature(_forward_attention)
     def forward(self, *args, **kwargs):
         """
@@ -1273,6 +1310,14 @@ class TransformerLayer(GraphableMegatronModule, BaseTransformerLayer, TwoStageAt
         if padding_mask is not None:
             padding_mask = padding_mask.view(mbs, tokens_per_sample)
         if input_ids is not None:
+            if input_ids.shape[1] != mbs * tokens_per_sample and self.config.sequence_parallel:
+                input_ids = (
+                    tensor_parallel.scatter_to_sequence_parallel_region(
+                        input_ids.transpose(0, 1).contiguous(), group=self.pg_collection.tp
+                    )
+                    .transpose(0, 1)
+                    .contiguous()
+                )
             input_ids = input_ids.view(mbs, tokens_per_sample)
         return hidden_states, padding_mask, input_ids, mbs
 

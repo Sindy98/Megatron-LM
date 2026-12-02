@@ -63,6 +63,7 @@ from megatron.core.full_cuda_graph import FullCudaGraphWrapper, get_shared_captu
 from megatron.core.inference.shards import build_inference_pg_collection
 from megatron.core.inference.shards_spec import spec_declares_disaggregation
 from megatron.core.inference.symmetric_memory import SymmetricMemoryManager
+from megatron.core.models.engram import close_engram_transports
 from megatron.core.models.gpt.experimental_attention_variant_module_specs import (
     is_gated_delta_net_variant,
     is_linear_attention_variant,
@@ -78,6 +79,7 @@ from megatron.core.num_microbatches_calculator import (
 from megatron.core.optimizer import (
     OptimizerConfig,
     ParamKey,
+    get_engram_config_overrides,
     get_megatron_optimizer,
     get_mup_config_overrides,
     get_standard_config_overrides,
@@ -138,6 +140,7 @@ from megatron.core.utils import (
     get_attr_wrapped_model,
     get_batch_on_this_cp_rank,
     get_batch_on_this_tp_rank,
+    get_extra_parameter_replica_groups,
     get_model_config,
     get_pg_rank,
     get_pg_size,
@@ -171,7 +174,11 @@ from megatron.training.logging.packed_sequence_stats import (
     consume_packed_sequence_stats_in_iteration,
     update_packed_sequence_stats,
 )
-from megatron.training.utils import is_gtp_remat_active, is_hybrid_model
+from megatron.training.utils import (
+    is_gtp_remat_active,
+    is_hybrid_model,
+    prepare_tokens_for_pipeline,
+)
 
 # Local.
 from . import ft_integration, one_logger_utils
@@ -2150,6 +2157,12 @@ def pretrain(
                 # (SystemExit from the exit-interval path is NOT caught here; it already
                 # flushed before sys.exit(). SIGKILL is unrecoverable regardless.)
                 _end_otel_job_spans()
+                try:
+                    close_engram_transports()
+                except Exception:  # pylint: disable=broad-except
+                    logging.getLogger(__name__).warning(
+                        "Cannot abort the Engram symmetric transports", exc_info=True
+                    )
                 raise
 
         print_datetime('after training is done')
@@ -2248,6 +2261,7 @@ def pretrain(
         # Deregister the GTP symmetric-memory pools: windows left registered when the
         # process groups are destroyed make NCCL abort.
         deregister_and_clear_gtp_symm_pools()
+    close_engram_transports(clean=True)
 
     ft_integration.shutdown()
     one_logger_utils.finish()
@@ -2357,15 +2371,20 @@ def wrap_model_chunks_with_ddp(
         List of DDP-wrapped chunks.
     """
 
+    extra_replica_groups = get_extra_parameter_replica_groups(pg_collection=pg_collection)
     if DP is not DDP and (
-        (pg_collection is not None and pg_collection.parameter_replica_groups)
+        extra_replica_groups
         or any(
             getattr(param, 'deferred_grad_producer', None) is not None
             for chunk in model_chunks
             for param in chunk.parameters()
         )
     ):
-        raise ValueError('Additional parameter domains and deferred gradients require standard DDP')
+        raise ValueError(
+            f"Parameter replica domains {sorted(extra_replica_groups)} and deferred gradients "
+            "require the standard DistributedDataParallel; Megatron FSDP and Torch FSDP2 do not "
+            "support them."
+        )
     n = len(model_chunks)
     if bucket_sizes is None:
         bucket_sizes = [ddp_config.bucket_size] * n
@@ -3023,6 +3042,14 @@ def setup_model_and_optimizer(
             )
             if mup_overrides:
                 config_overrides = {**(config_overrides or {}), **mup_overrides}
+        engram_config = getattr(cfg.model, "engram_config", None)
+        if engram_config is not None:
+            engram_overrides = get_engram_config_overrides(
+                config,
+                lr_multiplier=engram_config.embedding_lr_multiplier,
+                weight_decay=engram_config.embedding_weight_decay,
+            )
+            config_overrides = {**(config_overrides or {}), **engram_overrides}
 
         optimizer = get_megatron_optimizer(
             config,
@@ -3387,7 +3414,7 @@ def train_step(forward_step_func, data_iterator, model, optimizer, opt_param_sch
 
         if getattr(config, "sequence_packing_scheduler", None) is not None:
             (
-                data_iterator,
+                forward_backward_data_iterator,
                 scheduled_num_microbatches,
                 total_real_tokens_in_batch,
                 seqlen_squared_sum_in_batch,
@@ -3398,6 +3425,22 @@ def train_step(forward_step_func, data_iterator, model, optimizer, opt_param_sch
             )
         else:
             scheduled_num_microbatches = get_num_microbatches()
+            forward_backward_data_iterator = data_iterator
+
+        if getattr(config, "engram_enabled", False):
+            engram_pg_collection = pg_collection
+            if engram_pg_collection is None:
+                engram_pg_collection = get_attr_wrapped_model(model[0], "pg_collection")
+            if engram_pg_collection is None:
+                engram_pg_collection = ProcessGroupCollection.use_mpu_process_groups()
+            forward_backward_data_iterator = prepare_tokens_for_pipeline(
+                forward_backward_data_iterator,
+                scheduled_num_microbatches,
+                args.micro_batch_size,
+                args.seq_length,
+                engram_pg_collection.pp,
+                engram_pg_collection.tp,
+            )
 
         # Forward pass.
         if save_activations_in_this_iteration:
@@ -3414,7 +3457,7 @@ def train_step(forward_step_func, data_iterator, model, optimizer, opt_param_sch
         with grad_context, _fb_cm:
             losses_reduced = forward_backward_func(
                 forward_step_func=forward_step_func,
-                data_iterator=data_iterator,
+                data_iterator=forward_backward_data_iterator,
                 model=model,
                 num_microbatches=scheduled_num_microbatches,
                 seq_length=args.seq_length,
@@ -5571,6 +5614,7 @@ def train(
             # Deregister the GTP symmetric-memory pools: windows left registered when the
             # process groups are destroyed make NCCL abort.
             deregister_and_clear_gtp_symm_pools()
+        close_engram_transports(clean=True)
 
         for model_module in model:
             if isinstance(model_module, DDP):
@@ -5625,6 +5669,13 @@ def evaluate(
     args = get_args()
     timers = get_timers()
     train_state = get_train_state()
+
+    if (
+        getattr(config, "engram_enabled", False)
+        and process_non_loss_data_func is not None
+        and non_loss_data_func is None
+    ):
+        raise RuntimeError("Engram does not support process_non_loss_data_func evaluation.")
 
     step_start_event = "on_test_step_start" if is_test else "on_eval_step_start"
     step_end_event = "on_test_step_end" if is_test else "on_eval_step_end"
@@ -5712,6 +5763,16 @@ def evaluate(
             else:
                 packed_data_iterator = data_iterator
                 scheduled_eval_num_microbatches = eval_num_microbatches
+
+            if getattr(config, "engram_enabled", False):
+                packed_data_iterator = prepare_tokens_for_pipeline(
+                    packed_data_iterator,
+                    scheduled_eval_num_microbatches,
+                    eval_micro_batch_size,
+                    args.seq_length,
+                    eval_pgc.pp,
+                    eval_pgc.tp,
+                )
 
             ft_integration.on_eval_step_start()
 

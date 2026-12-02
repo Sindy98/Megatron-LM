@@ -10,7 +10,12 @@ import torch
 
 from ..config_logger import has_config_logger_enabled, log_config_to_disk
 from ..optimizer.param_layout import FullParamLayout
-from ..process_groups_config import ProcessGroupCollection, get_parameter_parallel_domain
+from ..process_groups_config import (
+    IMPLICIT_PARAMETER_DOMAINS,
+    ProcessGroupCollection,
+    get_parameter_parallel_domain,
+    replica_group_shard,
+)
 from ..transformer.cuda_graphs import is_graph_capturing
 from ..transformer.transformer_config import TransformerConfig
 from ..utils import PARAM_READY_CALLBACK_ATTR, log_single_rank
@@ -22,7 +27,12 @@ except ImportError:
 
 from .data_parallel_base import _BaseDataParallel
 from .distributed_data_parallel_config import DistributedDataParallelConfig
-from .param_and_grad_buffer import _ParamAndGradBuffer, group_params_for_buffers, partition_buckets
+from .param_and_grad_buffer import (
+    _ParamAndGradBuffer,
+    get_all_buffers,
+    group_params_for_buffers,
+    partition_buckets,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -171,21 +181,52 @@ class DistributedDataParallel(_BaseDataParallel):
         self.pp_group = process_group_dict['pp_group']
         self.ep_group = process_group_dict['ep_group']
 
-        extra_replica_groups = getattr(pg_collection, 'parameter_replica_groups', None) or {}
-        if {'dense', 'expert'} & extra_replica_groups.keys():
-            raise ValueError('Additional parameter domains cannot replace dense/expert groups')
+        extra_replica_groups = (
+            process_group_dict.get('parameter_replica_groups')
+            or getattr(pg_collection, 'parameter_replica_groups', None)
+            or {}
+        )
+        reserved_domains = set(IMPLICIT_PARAMETER_DOMAINS) & extra_replica_groups.keys()
+        if reserved_domains:
+            raise ValueError(
+                f"Parameter domains {sorted(reserved_domains)} are implicit and cannot be "
+                "registered in pg_collection.parameter_replica_groups."
+            )
+        if extra_replica_groups:
+            if ddp_config.num_distributed_optimizer_instances != 1:
+                raise ValueError(
+                    "Extra parameter domains require num_distributed_optimizer_instances == 1, "
+                    f"got {ddp_config.num_distributed_optimizer_instances}."
+                )
+            if ProcessGroupCollection.is_gtp_remat_active(process_group_dict):
+                raise ValueError("Extra parameter domains do not support GTP weight remat.")
+            dp_cp_ranks = torch.distributed.get_process_group_ranks(self.dp_cp_group)
+            for domain, group in extra_replica_groups.items():
+                group_ranks = torch.distributed.get_process_group_ranks(group)
+                try:
+                    replica_group_shard(dp_cp_ranks, group_ranks)
+                except ValueError:
+                    raise ValueError(
+                        f"The replica group of parameter domain {domain!r} (ranks {group_ranks}) "
+                        f"must be part of dp_cp (ranks {dp_cp_ranks}) as a strided slice "
+                        "dp_cp[o::n], as create_row_parallel_groups(dp_cp, ...) builds it."
+                    ) from None
         self.parameter_replica_groups = {
             'dense': self.dp_cp_group,
             'expert': self.expt_dp_group,
             **extra_replica_groups,
         }
-        if (
-            len(self.parameter_replica_groups) > 2
-            and ddp_config.num_distributed_optimizer_instances != 1
-        ):
-            raise ValueError(
-                'Additional parameter domains require one distributed optimizer instance'
-            )
+        for name, param in self.module.named_parameters():
+            domain = get_parameter_parallel_domain(param)
+            if domain not in self.parameter_replica_groups:
+                raise ValueError(
+                    f"Parameter {name} belongs to domain {domain!r}, which has no replica group "
+                    "in pg_collection.parameter_replica_groups."
+                )
+            if domain not in IMPLICIT_PARAMETER_DOMAINS and getattr(param, 'zero_out_wgrad', False):
+                raise ValueError(
+                    f"Parameter {name} of domain {domain!r} must not set zero_out_wgrad."
+                )
 
         # GTP weight-shard axes, None when GTP-remat is inactive. The buffers use these to
         # elect one rank per module for layout logging; every peer on these axes holds a
@@ -419,7 +460,7 @@ class DistributedDataParallel(_BaseDataParallel):
                 param_to_name,
                 scaling_factor,
                 param_indices,
-                self.ddp_config.nccl_ub,
+                self.ddp_config.nccl_ub and buffer_key.parallel_domain is None,
                 pg_collection,
                 param_layout=param_layout,
             )
@@ -442,6 +483,13 @@ class DistributedDataParallel(_BaseDataParallel):
             )
             for name, buffers in self.buffers_by_domain.items()
         }
+        for domain, bucket_groups in self.bucket_groups_by_domain.items():
+            if (
+                domain not in IMPLICIT_PARAMETER_DOMAINS
+                and self.parameter_replica_groups[domain].size() == 1
+            ):
+                for bucket_group in bucket_groups:
+                    bucket_group.collectives_are_identity = True
         self.bucket_groups = self.bucket_groups_by_domain['dense']
         self.expert_parallel_bucket_groups = self.bucket_groups_by_domain['expert']
 
@@ -819,7 +867,7 @@ class DistributedDataParallel(_BaseDataParallel):
 
     def scale_gradients(self, scaling_factor: float):
         """Scale all gradients inside the buffers by `scaling_factor`."""
-        for buffer in self.all_buffers:
+        for buffer in get_all_buffers(self):
             buffer.scale_gradients(scaling_factor)
 
     def zero_grad_buffer(self):
@@ -836,7 +884,7 @@ class DistributedDataParallel(_BaseDataParallel):
             # to True, and there will be a double-GA.
             for param in self.params_with_grad:
                 param.grad_added_to_main_grad = False
-        for buffer in self.all_buffers:
+        for buffer in get_all_buffers(self):
             buffer.reset()
         for bucket_group in self.all_bucket_groups:
             bucket_group.reset()
@@ -846,9 +894,10 @@ class DistributedDataParallel(_BaseDataParallel):
         Syncs parameters across all DP ranks.
         """
         for param in self.module.parameters():
-            data_parallel_group = self.parameter_replica_groups[
-                get_parameter_parallel_domain(param)
-            ]
+            domain = get_parameter_parallel_domain(param)
+            data_parallel_group = self.parameter_replica_groups[domain]
+            if domain not in IMPLICIT_PARAMETER_DOMAINS and data_parallel_group.size() == 1:
+                continue
             torch.distributed.broadcast(
                 param.data,
                 src=torch.distributed.get_global_rank(data_parallel_group, 0),
@@ -880,7 +929,7 @@ class DistributedDataParallel(_BaseDataParallel):
         if synchronize:
             torch.cuda.synchronize()
 
-        buffers = self.all_buffers
+        buffers = get_all_buffers(self)
         # Only registered buffers own pools that need collective deregistration and release;
         # every buffer still offloads its gradient storage in the full buffers loop below.
         registered_buffers = [buffer for buffer in buffers if buffer.nccl_mem_pool is not None]
@@ -924,7 +973,7 @@ class DistributedDataParallel(_BaseDataParallel):
         Args:
             synchronize: Whether to call torch.cuda.synchronize() after allocation.
         """
-        for buffer in self.all_buffers:
+        for buffer in get_all_buffers(self):
             if buffer.nccl_grad_pool_is_separate and buffer.nccl_mem_pool is None:
                 buffer.reload_grad_buffer_into_nccl_pool()
             else:

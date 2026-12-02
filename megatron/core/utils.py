@@ -971,11 +971,44 @@ def log_on_each_pipeline_stage(
         logger.log(level, msg, *args, **kwargs)
 
 
+def get_extra_parameter_replica_groups(
+    model: Optional[List[torch.nn.Module]] = None, pg_collection: Optional[Any] = None
+) -> Dict[str, torch.distributed.ProcessGroup]:
+    """Return the replica groups of the extra parameter domains, keyed by domain name.
+
+    Extra domains are the parameter domains other than ``dense`` and ``expert`` (for example
+    sharded Engram tables), registered in ``ProcessGroupCollection.parameter_replica_groups``.
+    The groups are read from ``pg_collection`` when it registers any, otherwise from the
+    DDP-wrapped chunks of ``model`` or from the unwrapped model's ``pg_collection``.
+    """
+    from megatron.core.process_groups_config import IMPLICIT_PARAMETER_DOMAINS
+
+    def _extra_groups(source):
+        groups = getattr(source, 'parameter_replica_groups', None)
+        if not isinstance(groups, dict):
+            return {}
+        return {
+            name: group for name, group in groups.items() if name not in IMPLICIT_PARAMETER_DOMAINS
+        }
+
+    extra_groups = _extra_groups(pg_collection)
+    for model_chunk in model or []:
+        if extra_groups:
+            break
+        extra_groups = _extra_groups(model_chunk) or _extra_groups(
+            getattr(unwrap_model(model_chunk), 'pg_collection', None)
+        )
+    return extra_groups
+
+
 def check_param_hashes_across_dp_replicas(
     model: List[torch.nn.Module], cross_check: bool = False, *, pg_collection=None
 ) -> bool:
     """Computes hashes of all parameters in model, all-gathers hashes across DP replicas,
     and then checks for equality between the locally-computed hashes and those of other ranks.
+
+    Parameters of extra domains (see ``get_extra_parameter_replica_groups``) are compared
+    across the replica group of their domain instead; a 1-rank replica group is skipped.
 
     NOTE: This function computes SHA-1 hashes on the CPU and thus needs to move all param
     tensors from GPU to CPU first; as a result, this function is not intended to be called
@@ -991,43 +1024,60 @@ def check_param_hashes_across_dp_replicas(
         True if all param hashes match with corresponding hash on DP replica 0 or
         across all replicas if cross_check is enabled, False otherwise.
     """
+    from megatron.core.process_groups_config import (
+        IMPLICIT_PARAMETER_DOMAINS,
+        get_parameter_parallel_domain,
+    )
 
-    from .process_groups_config import get_parameter_parallel_domain
-
+    extra_replica_groups = get_extra_parameter_replica_groups(model, pg_collection)
+    extra_domains = sorted(
+        domain for domain, group in extra_replica_groups.items() if group.size() > 1
+    )
     if pg_collection is None:
-        model_groups = getattr(unwrap_model(model[0]), 'pg_collection', None)
-        if model_groups is not None and getattr(model_groups, 'parameter_replica_groups', None):
-            pg_collection = model_groups
-    if pg_collection is None:
-        # Migration fallback for callers that have not threaded explicit groups.
-        replica_groups = {
-            'dense': parallel_state.get_data_parallel_group(with_gtp_remat=False),
-            'expert': parallel_state.get_expert_data_parallel_group(with_gtp_remat=False),
-        }
+        dense_group = parallel_state.get_data_parallel_group(with_gtp_remat=False)
+        expert_group = parallel_state.get_expert_data_parallel_group(with_gtp_remat=False)
     else:
-        replica_groups = {
-            'dense': pg_collection.dp_cp,
-            'expert': pg_collection.expt_dp,
-            **(pg_collection.parameter_replica_groups or {}),
-        }
-    params_by_domain = {name: [] for name in replica_groups}
-    hashes_by_domain = {name: [] for name in replica_groups}
+        dense_group = pg_collection.dp_cp
+        expert_group = pg_collection.expt_dp
+
+    non_expert_params, expert_params = [], []
+    local_non_expert_param_hashes, local_expert_param_hashes = [], []
+    extra_params = {domain: [] for domain in extra_domains}
+    local_extra_param_hashes = {domain: [] for domain in extra_domains}
     for model_chunk_id, model_chunk in enumerate(model):
         for param_name, param in model_chunk.named_parameters():
             domain = get_parameter_parallel_domain(param)
+            if domain not in IMPLICIT_PARAMETER_DOMAINS:
+                if domain not in extra_replica_groups:
+                    raise ValueError(
+                        f"No replica process group is registered for parameter domain "
+                        f"{domain!r} of {param_name} in model chunk {model_chunk_id}"
+                    )
+                if domain not in extra_params:
+                    continue
             param_hash = torch.frombuffer(
                 array.array(
                     "B", hashlib.sha1(param.data.to("cpu").float().numpy(force=True)).digest()
                 ),
                 dtype=torch.uint8,
             )
-            params_by_domain[domain].append((model_chunk_id, param_name, param))
-            hashes_by_domain[domain].append(param_hash)
+            if domain == 'dense':
+                non_expert_params.append((model_chunk_id, param_name, param))
+                local_non_expert_param_hashes.append(param_hash)
+            elif domain == 'expert':
+                expert_params.append((model_chunk_id, param_name, param))
+                local_expert_param_hashes.append(param_hash)
+            else:
+                extra_params[domain].append((model_chunk_id, param_name, param))
+                local_extra_param_hashes[domain].append(param_hash)
 
     all_param_hashes_match = True
-    for domain, all_gather_group in replica_groups.items():
-        params = params_by_domain[domain]
-        local_param_hashes = hashes_by_domain[domain]
+    for params, local_param_hashes, all_gather_group in zip(
+        [non_expert_params, expert_params] + [extra_params[domain] for domain in extra_domains],
+        [local_non_expert_param_hashes, local_expert_param_hashes]
+        + [local_extra_param_hashes[domain] for domain in extra_domains],
+        [dense_group, expert_group] + [extra_replica_groups[domain] for domain in extra_domains],
+    ):
         # Collect per-parameter hashes across all ranks in group.
         assert len(params) == len(local_param_hashes)
         if len(params) == 0:

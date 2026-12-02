@@ -448,6 +448,15 @@ class HybridStack(MegatronModule):
             self.layers = group_layers_into_shortcut_blocks(
                 self.layers, self.layer_type_list, self.config, pp_layer_offset=pp_layer_offset
             )
+            for layer in self.layers:
+                if isinstance(layer, ShortcutMoEBlock) and (
+                    self._uses_engram(layer.compute_layer) or self._uses_engram(layer.moe_layer)
+                ):
+                    raise ValueError(
+                        "Engram cannot run inside a shortcut MoE pair (layers "
+                        f"{layer.compute_layer.layer_number} and {layer.moe_layer.layer_number}): "
+                        "both halves bypass the layer entry point that applies the memory."
+                    )
             self._execution_layer_indices = [
                 (
                     layer.attn_local_idx
@@ -503,6 +512,12 @@ class HybridStack(MegatronModule):
             return False
         router = getattr(getattr(inner_layer, "mlp", None), "router", None)
         return bool(getattr(router, "is_hash_layer", False))
+
+    @staticmethod
+    def _uses_engram(layer: torch.nn.Module) -> bool:
+        """Return whether a (possibly mHC-wrapped) TransformerLayer owns an Engram memory."""
+        inner_layer = getattr(layer, "inner_layer", layer)
+        return getattr(inner_layer, "engram", None) is not None
 
     def set_input_tensor(self, input_tensor: Tensor):
         """Set input tensor to be used instead of forward()'s input.
@@ -822,6 +837,12 @@ class HybridStack(MegatronModule):
                         # Keep both residuals in the layer's layout, inside the CP conversions.
                         residual_accumulator = hidden_states
                         # Layers have 1-indexed layer numbers attribute.
+                        uses_engram = self._uses_engram(layer)
+                        layer_input_ids = input_ids
+                        if uses_engram and cp_layout_state is not None:
+                            layer_input_ids = cp_layout_state.get_layer_input_ids(
+                                physical_layer_idx, input_ids, sequence_parallel_local=False
+                            )
                         inner_quant_context = get_inner_quant_context(
                             layer_config, layer.layer_number - 1
                         )
@@ -856,8 +877,10 @@ class HybridStack(MegatronModule):
                                     layer, HyperConnectionHybridLayer
                                 ):
                                     layer_kwargs["mhc_recompute_manager"] = mhc_manager
-                                if input_ids is not None and self._uses_hash_routing(layer):
-                                    layer_kwargs["input_ids"] = input_ids
+                                if input_ids is not None and (
+                                    uses_engram or self._uses_hash_routing(layer)
+                                ):
+                                    layer_kwargs["input_ids"] = layer_input_ids
                                 if mhc_state is not None:
                                     layer_kwargs["mhc_state"] = mhc_state
                                 if self.forward_adapter is not None:

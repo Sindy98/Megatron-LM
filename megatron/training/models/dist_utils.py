@@ -31,7 +31,7 @@ from megatron.core.enums import ModelType
 from megatron.core.process_groups_config import ProcessGroupCollection
 from megatron.core.transformer import MegatronModule, TransformerConfig
 from megatron.core.transformer.module import Float16Module
-from megatron.core.utils import get_model_config, get_pg_rank
+from megatron.core.utils import get_extra_parameter_replica_groups, get_model_config, get_pg_rank
 
 try:
     from megatron.core.fp8_utils import correct_amax_history_if_needed
@@ -319,15 +319,25 @@ def _ddp_wrap(
     else:
         DP = DistributedDataParallel
 
+    extra_replica_groups = get_extra_parameter_replica_groups(pg_collection=pg_collection)
     if DP is not DistributedDataParallel and (
-        pg_collection.parameter_replica_groups
+        extra_replica_groups
         or any(
             getattr(param, 'deferred_grad_producer', None) is not None
             for chunk in model
             for param in chunk.parameters()
         )
     ):
-        raise ValueError('Additional parameter domains and deferred gradients require standard DDP')
+        raise ValueError(
+            f"Parameter replica domains {sorted(extra_replica_groups)} and deferred gradients "
+            "require the standard DistributedDataParallel; Megatron FSDP and Torch FSDP2 do not "
+            "support them."
+        )
+    layout_kwargs = {}
+    if extra_replica_groups:
+        layout_kwargs["parallel_group_sizes"] = {
+            name: group.size() for name, group in extra_replica_groups.items()
+        }
 
     if not use_torch_fsdp2:
         if ddp_config.num_buckets is not None:
@@ -442,12 +452,7 @@ def _ddp_wrap(
                             if intra_expt_dp_group is not None
                             else pg_collection.expt_dp
                         ).size(),
-                        parallel_group_sizes={
-                            name: group.size()
-                            for name, group in (
-                                pg_collection.parameter_replica_groups or {}
-                            ).items()
-                        },
+                        **layout_kwargs,
                     )
 
                 wrapped_chunk = DP(

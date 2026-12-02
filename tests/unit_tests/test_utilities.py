@@ -1,6 +1,7 @@
 # Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 import os
 from argparse import Namespace
+from contextlib import contextmanager
 from datetime import timedelta
 from typing import Literal
 
@@ -154,6 +155,32 @@ def reset_transient_process_state():
     # Built from the first model (TestMTPCudaGraphExpertParallel resets it by hand).
     inference_utils.moe_layer_cache = None
     inference_utils._moe_metadata_sync_initialized = False
+
+
+@contextmanager
+def release_process_groups():
+    """Destroy the process groups created inside the block when it ends."""
+    created = []
+    new_group = torch.distributed.new_group
+
+    def tracking_new_group(*args, **kwargs):
+        group = new_group(*args, **kwargs)
+        created.append(group)
+        return group
+
+    torch.distributed.new_group = tracking_new_group
+    try:
+        yield
+    finally:
+        torch.distributed.new_group = new_group
+        if created and torch.distributed.is_initialized():
+            Utils.inited = True
+            Utils.destroy_model_parallel()
+            for group in created:
+                try:
+                    torch.distributed.destroy_process_group(group)
+                except ValueError:
+                    pass
 
 
 def is_nccl_ep_available():

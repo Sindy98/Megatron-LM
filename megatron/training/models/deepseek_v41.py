@@ -110,7 +110,7 @@ class DeepSeekV41ModelBuilder(HybridModelBuilder):
                 raise ValueError(
                     'Independent Engram parallelism requires TP=1 and no GTP remapping'
                 )
-            pg_collection.engram, pg_collection.engram_dp = create_row_parallel_groups(
+            pg_collection.engram, pg_collection.engram_dp, _ = create_row_parallel_groups(
                 pg_collection.dp_cp,
                 options.parallel_size,
                 world_group=torch.distributed.group.WORLD,

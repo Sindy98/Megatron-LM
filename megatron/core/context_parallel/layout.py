@@ -9,7 +9,11 @@ from typing import Literal
 import torch
 
 from megatron.core.packed_seq_params import PackedSeqParams
-from megatron.core.tensor_parallel.mappings import all_to_all
+from megatron.core.tensor_parallel.mappings import (
+    all_to_all,
+    gather_from_sequence_parallel_region,
+    scatter_to_sequence_parallel_region,
+)
 
 CPLayout = Literal["contiguous", "zigzag"]
 
@@ -757,6 +761,12 @@ class ContextParallelLayoutState:
     thd_plan: THDCPLayoutPlan | None
     contiguous_packed_seq_params: PackedSeqParams | None
     zigzag_packed_seq_params: PackedSeqParams | None
+    _input_ids_by_layout: dict[CPLayout, torch.Tensor] = field(
+        default_factory=dict, init=False, repr=False
+    )
+    _replicated_input_ids_by_layout: dict[CPLayout, torch.Tensor] = field(
+        default_factory=dict, init=False, repr=False
+    )
 
     def prepare_layer(
         self, layer_index: int, hidden_states: torch.Tensor
@@ -769,6 +779,33 @@ class ContextParallelLayoutState:
             else self.contiguous_packed_seq_params
         )
         return hidden_states, packed_seq_params
+
+    def get_layer_input_ids(
+        self,
+        layer_index: int,
+        input_ids: torch.Tensor | None,
+        *,
+        sequence_parallel_local: bool = True,
+    ) -> torch.Tensor | None:
+        """Align batch-first boundary token IDs with a layer's activations."""
+        target_layout = self.manager.layer_layouts[layer_index]
+        if input_ids is None or target_layout == self.manager.boundary_layout:
+            return input_ids
+        reshard = self.manager.sequence_parallel and not sequence_parallel_local
+        cache = self._replicated_input_ids_by_layout if reshard else self._input_ids_by_layout
+        if target_layout not in cache:
+            value = input_ids.transpose(0, 1)
+            if reshard:
+                value = scatter_to_sequence_parallel_region(
+                    value.contiguous(), group=self.manager.tp_group
+                )
+            value = self.manager._convert_cp_layout(
+                value, self.manager.boundary_layout, target_layout, self.thd_plan
+            )
+            if reshard:
+                value = gather_from_sequence_parallel_region(value, group=self.manager.tp_group)
+            cache[target_layout] = value.transpose(0, 1).contiguous()
+        return cache[target_layout]
 
     def finalize_layer(self, layer_index: int, hidden_states: torch.Tensor) -> torch.Tensor:
         """Finalize a layer's output layout."""

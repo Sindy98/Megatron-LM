@@ -119,8 +119,14 @@ def checkpointed_forward(
                 )
                 inner_layer = getattr(layer, "inner_layer", layer)
                 router = getattr(getattr(inner_layer, "mlp", None), "router", None)
-                if input_ids is not None and getattr(router, "is_hash_layer", False):
-                    layer_kwargs["input_ids"] = input_ids
+                owns_engram = getattr(inner_layer, "engram", None) is not None
+                layer_input_ids = input_ids
+                if owns_engram and cp_layout_state is not None:
+                    layer_input_ids = cp_layout_state.get_layer_input_ids(
+                        index, input_ids, sequence_parallel_local=False
+                    )
+                if input_ids is not None and (owns_engram or getattr(router, "is_hash_layer", False)):
+                    layer_kwargs["input_ids"] = layer_input_ids
                 with inner_quantization_context:
                     if isinstance(layer, TransformerLayer):
                         hidden_states, context = layer(**layer_kwargs)

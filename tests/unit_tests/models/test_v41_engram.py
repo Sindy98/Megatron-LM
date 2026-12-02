@@ -1415,7 +1415,7 @@ def _independent_engram_worker(rank, path, use_layout):
     dist.init_process_group('gloo', init_method='file://' + path, rank=rank, world_size=4)
     try:
         world = dist.group.WORLD
-        shard, replicas = create_row_parallel_groups(
+        shard, replicas, _ = create_row_parallel_groups(
             world, 2, world_group=world, name='ENGRAM_TEST'
         )
         for member in range(4):
@@ -1557,7 +1557,7 @@ def test_prefetched_mxfp8_deferred_gradient_ddp(communication_backend):
     try:
         model_parallel_cuda_manual_seed(123)
         pg = ProcessGroupCollection.use_mpu_process_groups()
-        pg.engram, pg.engram_dp = create_row_parallel_groups(
+        pg.engram, pg.engram_dp, _ = create_row_parallel_groups(
             pg.dp_cp, 2, world_group=dist.group.WORLD, name='ENGRAM_RUNTIME_TEST'
         )
         pg.parameter_replica_groups = {'engram': pg.engram_dp}

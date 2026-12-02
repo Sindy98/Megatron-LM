@@ -149,9 +149,38 @@ param_group_identifier_keys = (
     *_param_group_override_keys(),
     # Optimizer-side structural flags (not user-overridable via ParamGroupOverride):
     'is_expert_parallel',
-    'parallel_domain',
     'is_decoupled_lr',
 )
+
+
+def get_param_group_identifier_value(param_group: Dict, key: str):
+    """Return a parameter-group identifier value with backward-compatible defaults."""
+    if key in param_group:
+        return param_group[key]
+    pre_key = f"pre_{key}"
+    if pre_key in param_group:
+        return param_group[pre_key]
+    return None
+
+
+def get_param_group_identifier_tuple(param_group: Dict) -> tuple:
+    """Return the tuple used to match optimizer parameter groups across checkpoints."""
+    return tuple(
+        get_param_group_identifier_value(param_group, key) for key in param_group_identifier_keys
+    )
+
+
+def keep_current_parallel_domain(loaded_group: Dict, current_group: Dict) -> None:
+    """Give a param group loaded from a checkpoint the parameter domain of the current run.
+
+    The domain describes this run's layout, not the saved one, and is not part of the
+    identifier: a table group matches across layouts that place it in different domains (it
+    reports ``is_expert_parallel=True`` in all of them), so the saved group's domain may be
+    stale or missing.
+    """
+    loaded_group.pop('parallel_domain', None)
+    if 'parallel_domain' in current_group:
+        loaded_group['parallel_domain'] = current_group['parallel_domain']
 MTP_GRAD_NORM_GROUP = 'mtp'
 GRAD_NORM_GROUP_ATTR = 'grad_norm_group'
 SEPARATE_GRAD_NORM_GROUPS = (MTP_GRAD_NORM_GROUP,)
@@ -679,7 +708,9 @@ class MegatronOptimizer(ABC):
         loaded_groups_map = {_identifier_for(group): group for group in state_dict_groups}
 
         final_groups = []
-        for key, params in zip(needed_groups, params_in_state_dict_order):
+        for current_group, key, params in zip(
+            current_groups, needed_groups, params_in_state_dict_order
+        ):
             if key not in loaded_groups_map:
                 available_keys = '\n'.join(str(k) for k in loaded_groups_map.keys())
                 raise ValueError(
@@ -691,6 +722,7 @@ class MegatronOptimizer(ABC):
             # Update group's parameters to preserve state dict ordering
             group = loaded_groups_map[key]
             group['params'] = params
+            keep_current_parallel_domain(group, current_group)
             final_groups.append(group)
 
         return final_groups
@@ -1802,6 +1834,7 @@ class ChainedOptimizer(MegatronOptimizer):
 
     def _enable_deferred_mxfp8_param_sync(self) -> List[Tuple[Any, Any]]:
         """Enable deferred DistOpt param sync and collect bucket groups to sync later."""
+        from ..distributed.param_and_grad_buffer import get_all_bucket_groups
         from .distrib_optimizer import DistributedOptimizer
         from .layer_wise_optimizer import _bucket_is_managed_by_layer_wise_optimizer
 
@@ -1824,11 +1857,7 @@ class ChainedOptimizer(MegatronOptimizer):
             # Defer every synchronous DistOpt until all shared-buffer owners have stepped.
             optimizer._defer_param_sync = True
             for model_chunk in optimizer.model_chunks:
-                for bucket_group in getattr(
-                    model_chunk,
-                    'all_bucket_groups',
-                    model_chunk.bucket_groups + model_chunk.expert_parallel_bucket_groups,
-                ):
+                for bucket_group in get_all_bucket_groups(model_chunk):
                     if not bucket_group.buckets:
                         continue
                     if _bucket_is_managed_by_layer_wise_optimizer(

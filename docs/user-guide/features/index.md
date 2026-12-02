@@ -19,6 +19,7 @@ cross_layer_state
 fine_grained_activation_offloading
 low_precision_training
 moe
+engram
 megatron_fsdp
 dist_optimizer
 checkpoint-merge

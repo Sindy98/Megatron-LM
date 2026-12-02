@@ -1,4 +1,8 @@
 # Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+#
+# Parts of this file are adapted from DeepSeek Engram (engram_demo_v1.py),
+# https://github.com/deepseek-ai/Engram at revision fb7f84a21f91223715394a33a1dc24bbfb7f788e,
+# licensed under the Apache License, Version 2.0 (http://www.apache.org/licenses/LICENSE-2.0).
 
 """Generate a deterministic offline tokenizer compression artifact for Engram."""
 
@@ -9,6 +13,8 @@ import json
 from pathlib import Path
 
 import numpy as np
+from tokenizers import Regex, normalizers
+from transformers import AutoTokenizer
 
 # Keep the utility runnable in a tokenizer-only environment. Model code validates these stable
 # wire-format constants independently and does not need to be imported here.
@@ -18,8 +24,6 @@ TOKENIZER_MAP_VERSION = 1
 
 def build_normalizer():
     """Build the exact official Engram compressed-token normalizer."""
-    from tokenizers import Regex, normalizers
-
     sentinel = "\ue000"
     return normalizers.Sequence(
         [
@@ -41,9 +45,9 @@ def build_remap(tokenizer) -> tuple[list[int], int]:
     key_to_new: dict[str, int] = {}
     remap = []
     for token_id in range(len(tokenizer)):
-        text = tokenizer.backend_tokenizer.decode([token_id], skip_special_tokens=False)
+        text = tokenizer.decode([token_id], skip_special_tokens=False)
         if "�" in text:
-            key = tokenizer.backend_tokenizer.id_to_token(token_id)
+            key = tokenizer.convert_ids_to_tokens(token_id)
         else:
             normalized = normalizer.normalize_str(text)
             key = normalized if normalized else text
@@ -54,21 +58,14 @@ def build_remap(tokenizer) -> tuple[list[int], int]:
 
 
 def build_layer_multipliers(
-    compressed_vocab_size: int,
-    layer_ids: list[int],
-    max_ngram_order: int,
-    hash_seed: int,
-    hash_layer_ids: list[int] | None = None,
+    compressed_vocab_size: int, layer_ids: list[int], max_ngram_order: int, hash_seed: int
 ) -> dict[str, list[int]]:
     """Generate the official NumPy-PCG64 odd multipliers."""
     max_long = np.iinfo(np.int64).max
     half_bound = max(1, int(max_long // compressed_vocab_size) // 2)
     result = {}
-    hash_layer_ids = layer_ids if hash_layer_ids is None else hash_layer_ids
-    if len(hash_layer_ids) != len(layer_ids):
-        raise ValueError("hash-layer-ids must contain one ID per layer-ids entry.")
-    for layer_id, hash_layer_id in zip(layer_ids, hash_layer_ids):
-        generator = np.random.default_rng(int(hash_seed + 10007 * hash_layer_id))
+    for layer_id in layer_ids:
+        generator = np.random.default_rng(int(hash_seed + 10007 * layer_id))
         values = generator.integers(low=0, high=half_bound, size=(max_ngram_order,), dtype=np.int64)
         result[str(layer_id)] = [int(value) for value in values * 2 + 1]
     return result
@@ -80,12 +77,6 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--tokenizer", required=True, help="Hugging Face tokenizer name or path")
     parser.add_argument("--output", required=True, type=Path)
     parser.add_argument("--layer-ids", required=True, type=int, nargs="+")
-    parser.add_argument(
-        "--hash-layer-ids",
-        type=int,
-        nargs="+",
-        help="Reference layer IDs for hash seeds; V4.1 uses zero-based block IDs.",
-    )
     parser.add_argument("--max-ngram-order", type=int, default=3)
     parser.add_argument("--hash-seed", type=int, default=0)
     parser.add_argument("--pad-token-id", type=int, required=True)
@@ -103,8 +94,6 @@ def parse_args() -> argparse.Namespace:
 
 def main() -> None:
     """Generate the artifact without importing tokenizer code in model execution."""
-    from transformers import AutoTokenizer
-
     args = parse_args()
     tokenizer = AutoTokenizer.from_pretrained(args.tokenizer, trust_remote_code=True)
     remap, compressed_vocab_size = build_remap(tokenizer)
@@ -131,13 +120,8 @@ def main() -> None:
         "max_ngram_order": args.max_ngram_order,
         "hash_seed": args.hash_seed,
         "layer_ids": args.layer_ids,
-        "hash_layer_ids": args.hash_layer_ids or args.layer_ids,
         "layer_multipliers": build_layer_multipliers(
-            compressed_vocab_size,
-            args.layer_ids,
-            args.max_ngram_order,
-            args.hash_seed,
-            args.hash_layer_ids,
+            compressed_vocab_size, args.layer_ids, args.max_ngram_order, args.hash_seed
         ),
         "remap": remap,
     }

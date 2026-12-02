@@ -569,8 +569,18 @@ class LayerWiseDistributedOptimizer(ChainedOptimizer):
         layouts = {}
         for buffer_key, (group_params, param_indices) in buffer_groups.items():
             if buffer_key.parallel_domain is not None:
+                if buffer_key.is_managed_by_layer_wise_optimizer and not any(
+                    getattr(p, 'use_sinkhorn', False) for p in group_params
+                ):
+                    raise ValueError(
+                        f"Parameters of domain {buffer_key.parallel_domain!r} cannot be managed "
+                        "by LayerWiseDistributedOptimizer; route them to the scalar optimizer."
+                    )
                 if not parallel_group_sizes or buffer_key.domain not in parallel_group_sizes:
-                    raise ValueError(f"Missing replica size for {buffer_key.domain!r}")
+                    raise ValueError(
+                        "No replica-group size was given for parameter domain "
+                        f"{buffer_key.domain!r}; pass parallel_group_sizes."
+                    )
                 dp_world_size = parallel_group_sizes[buffer_key.domain]
             elif buffer_key.is_expert_parallel:
                 dp_world_size = (
