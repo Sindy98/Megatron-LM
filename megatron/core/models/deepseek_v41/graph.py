@@ -49,7 +49,7 @@ def attention_region(layer, codec, kwargs, loss):
     }
 
     def fields(schema):
-        return tuple(f for f in schema.fields if f.key not in ('mhc', 'tokens'))
+        return tuple(f for f in schema.fields if f.key not in ('mhc', 'tokens', 'image_mask'))
 
     outputs = fields(codec.schema(boundary + 1, loss=loss))
     return StatefulModule(
@@ -72,19 +72,22 @@ class RouterRegion(nn.Module):
 
     def forward(self, hidden, values):
         """Keep the routing map and its differentiable probabilities explicit."""
+        extra = {'image_mask': values['image_mask']} if 'image_mask' in values else {}
         probs, routes = self.compute_routing(
             hidden,
             packed_seq_params=self.codec.packed(values),
             padding_mask=values.get('padding_mask'),
             input_ids=values.get('input_ids'),
+            **extra,
         )
         return hidden, dict(probs=probs, routes=routes)
 
 
 def router_region(moe, codec, hidden, values, *, padding_mask=None, input_ids=None):
     """Infer the configured router's dense/compact result format without updating counts."""
-    fields = tuple(f for f in codec.schema(0).fields if f.key in ('cu', 'cu_padded'))
-    values = {f.key: values[f.key] for f in fields}
+    fields = tuple(f for f in codec.schema(0).fields if f.key in ('cu', 'cu_padded', 'image_mask'))
+    values = {f.key: values[f.key] for f in fields if f.key in values}
+    fields = tuple(f for f in fields if f.key in values)
     for key, tensor in (('padding_mask', padding_mask), ('input_ids', input_ids)):
         if tensor is not None:
             values[key] = tensor

@@ -3,6 +3,7 @@
 """V4.1 execution on HybridStack, with shared state explicit at every replay boundary."""
 
 from dataclasses import dataclass, field, replace
+from functools import partial
 
 import torch
 from torch import nn
@@ -10,6 +11,7 @@ from torch import nn
 from megatron.core.component_nvtx import layer_scope
 from megatron.core.extensions.transformer_engine import te_checkpoint
 from megatron.core.fp8_utils import get_fp8_context, get_fp8_recipe, is_first_last_bf16_layer
+from megatron.core.models.deepseek_v41.moe import ModalityMoELayer, ModalityRouter
 from megatron.core.models.hybrid.hybrid_layer_specs import hybrid_stack_spec
 from megatron.core.models.hybrid.hybrid_stack_adapter import HybridStackForwardContext
 from megatron.core.tensor_observation import observe_layer_residuals
@@ -23,9 +25,21 @@ from megatron.core.transformer.experimental_attention_variant.dsa import (
 )
 from megatron.core.transformer.state_boundary import TensorField
 from megatron.core.transformer.stateful_module import StatefulGraphs, StatefulModule
+from megatron.core.transformer.transformer_layer import TransformerLayer
 
 from .graph import attention_region, router_region
-from .state import V41StateCodec
+from .state import MultimodalCSA2State, V41StateCodec
+
+
+def _engram_token_mask(csa, values):
+    """Combine packed THD validity with multimodal image-boundary masks for Engram."""
+    layout = csa.thd_layout
+    mask = None if layout is None else layout.valid_tokens.unsqueeze(0)
+    image_mask = values.get('image_mask')
+    if image_mask is not None:
+        text_mask = ~image_mask
+        mask = text_mask if mask is None else (mask & text_mask)
+    return mask
 
 
 @dataclass
@@ -56,7 +70,7 @@ class _LayerRegion(nn.Module):
         with get_fp8_context(self.layer.config, boundary):
             engram = getattr(self.layer, 'engram', None)
             if engram is not None:
-                mask = csa.thd_layout.valid_tokens.unsqueeze(0) if packed is not None else None
+                mask = _engram_token_mask(csa, values)
                 hidden = engram(hidden, token_mask=mask, embeddings=values[f'engram_{boundary}'])
             hidden, _ = self.layer(
                 hidden_states=hidden,
@@ -258,7 +272,7 @@ class DeepSeekV41Adapter:
         layout = context.cross_layer_state.thd_layout
         context.hashes = context.hasher(
             context.values['tokens'],
-            None if layout is None else layout.valid_tokens.unsqueeze(0),
+            _engram_token_mask(context.cross_layer_state, context.values),
             None if layout is None else layout.sequence_ids.unsqueeze(0),
             cp_group=self.pg_collection.cp,
         )
@@ -511,10 +525,9 @@ class DeepSeekV41Adapter:
         if not recompute and (capture or graph_key in self.graphs):
             engram = getattr(layer, 'engram', None)
             if engram is not None:
-                layout = csa.thd_layout
                 hidden_states = engram(
                     hidden_states,
-                    token_mask=None if layout is None else layout.valid_tokens.unsqueeze(0),
+                    token_mask=_engram_token_mask(csa, context.values),
                     embeddings=self._lookup_engram(layer, context),
                 )
             hidden_states, objective = self._run_consumer_graph(
@@ -550,10 +563,9 @@ class DeepSeekV41Adapter:
         else:
             csa.indexer_loss = None
             if getattr(layer, 'engram', None) is not None:
-                layout = csa.thd_layout
                 hidden_states = layer.engram(
                     hidden_states,
-                    token_mask=None if layout is None else layout.valid_tokens.unsqueeze(0),
+                    token_mask=_engram_token_mask(csa, context.values),
                     embeddings=self._lookup_engram(layer, context),
                 )
             hidden_states, _ = layer(
@@ -609,5 +621,23 @@ deepseek_v41_stack_spec = replace(
     hybrid_stack_spec,
     submodules=replace(
         hybrid_stack_spec.submodules, csa2_layer=csa2_layer_spec, forward_adapter=DeepSeekV41Adapter
+    ),
+)
+
+# Eager modality routing uses the same dispatcher and expert implementations.
+_moe_layer = deepseek_v41_stack_spec.submodules.moe_layer
+_modality_mlp = partial(
+    ModalityMoELayer,
+    submodules=replace(_moe_layer.submodules.mlp.keywords["submodules"], router=ModalityRouter),
+)
+deepseek_v41_multimodal_stack_spec = replace(
+    deepseek_v41_stack_spec,
+    submodules=replace(
+        deepseek_v41_stack_spec.submodules,
+        moe_layer=replace(
+            _moe_layer,
+            module=TransformerLayer,
+            submodules=replace(_moe_layer.submodules, mlp=_modality_mlp),
+        ),
     ),
 )

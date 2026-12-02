@@ -151,6 +151,11 @@ class HyperConnectionHybridLayer(MegatronModule):
             )
             return output_with_bias, None, layer.hidden_dropout, layer.config.bias_dropout_fusion
 
+        mlp_kwargs = (
+            cross_layer_state.mlp_kwargs(layer.layer_number)
+            if cross_layer_state is not None and hasattr(cross_layer_state, "mlp_kwargs")
+            else {}
+        )
         output_with_bias, residual = layer._forward_mlp_output_with_bias(
             hidden_states,
             inference_context=inference_context,
@@ -158,6 +163,7 @@ class HyperConnectionHybridLayer(MegatronModule):
             packed_seq_params=packed_seq_params,
             input_ids=input_ids,
             mhc_recompute_manager=mhc_recompute_manager,
+            **({"mlp_kwargs": mlp_kwargs} if mlp_kwargs else {}),
         )
         if layer.recompute_pre_mlp_layernorm or (
             mhc_recompute_manager is not None and layer.mhc_checkpoint_pre_mlp_layernorm

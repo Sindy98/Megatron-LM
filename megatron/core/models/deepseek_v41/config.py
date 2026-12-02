@@ -3,7 +3,7 @@
 """Configuration for V4.1 conditional n-gram memory."""
 
 import math
-from dataclasses import dataclass
+from dataclasses import dataclass, fields
 from typing import Any
 
 import torch
@@ -89,6 +89,41 @@ class EngramConfig:
             raise ValueError("Engram hybridep_chunk_size must be a positive multiple of 64")
 
 
+@dataclass(frozen=True)
+class VisionConfig:
+    """DeepSeek-ViT architecture and image preprocessing dimensions."""
+
+    num_hidden_layers: int
+    """Number of bidirectional vision transformer blocks."""
+
+    hidden_size: int
+    """Vision residual-stream width."""
+
+    num_attention_heads: int
+    """Attention heads in each vision block."""
+
+    intermediate_size: int
+    """Vision SwiGLU intermediate width."""
+
+    patch_size: int
+    """Image patch edge length in pixels."""
+
+    rope_theta: float
+    """Base frequency for the vision encoder's two-dimensional RoPE."""
+
+    downsample_ratio: int
+    """Spatial pixel-unshuffle stride before the language projector."""
+
+    max_image_tokens: int
+    """Maximum projected image-span length, including delimiters."""
+
+    min_pixels: int
+    """Minimum image area used by the preprocessing resize policy."""
+
+    max_wh_ratio: int | None = None
+    """Optional maximum width-to-height ratio before resizing."""
+
+
 @dataclass
 class DeepSeekV41Config(MLATransformerConfig):
     """V4.1 uses two Hybrid layers (attention and MoE) per logical block."""
@@ -98,6 +133,9 @@ class DeepSeekV41Config(MLATransformerConfig):
 
     engram_config: EngramConfig | None = None
     """Conditional-memory modules; None constructs a backbone without Engram."""
+
+    vision_config: VisionConfig | None = None
+    """Vision encoder and image preprocessor; None selects text-only inputs."""
 
     def __post_init__(self):
         if self.num_layers % 2 or self.num_layers <= 0:
@@ -124,6 +162,10 @@ class DeepSeekV41Config(MLATransformerConfig):
             ids = self.engram_config.layer_ids
             if len(ids) != len(set(ids)) or any(i < 0 or i >= self.num_layers // 2 for i in ids):
                 raise ValueError("Engram layers must be distinct zero-based logical blocks")
+        if self.vision_config is not None:
+            v = self.vision_config
+            if v.hidden_size % v.num_attention_heads or v.hidden_size // v.num_attention_heads % 4:
+                raise ValueError("Vision heads require a dimension divisible by four for 2D RoPE")
         super().__post_init__()
         # After the base class, which migrates the deprecated cuda_graph_modules spelling.
         if self.engram_config is not None and self.cuda_graph_impl == "full_iteration":
@@ -223,6 +265,17 @@ class DeepSeekV41Config(MLATransformerConfig):
                     }
                 )
                 if text.get("engram_layer_ids")
+                else None
+            ),
+            vision_config=(
+                VisionConfig(
+                    **{
+                        field.name: hf["vision_config"][field.name]
+                        for field in fields(VisionConfig)
+                        if field.name in hf["vision_config"]
+                    }
+                )
+                if hf.get("vision_config")
                 else None
             ),
         )

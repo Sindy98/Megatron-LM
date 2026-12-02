@@ -243,6 +243,10 @@ class CrossLayerState(Protocol):
         """Return the arguments understood by this state's attention implementation."""
         ...
 
+    def mlp_kwargs(self, layer_number: int) -> dict[str, Any]:
+        """Return optional MLP arguments; attention-only states use the empty default."""
+        return {}
+
 
 class MlpInterface(Protocol):
     """Interface for MLP implementations in the transformer layer."""
@@ -1163,6 +1167,8 @@ class TransformerLayer(GraphableMegatronModule, BaseTransformerLayer, TwoStageAt
             'layer', 'megatron.layer.forward', **{'megatron.layer_number': self.layer_number}
         ):
             hidden_states, context = self._forward_attention(*args, **kwargs)
+            state = kwargs.get("cross_layer_state")
+            extra_mlp_kwargs = state.mlp_kwargs(self.layer_number) if hasattr(state, "mlp_kwargs") else {}
             with _otel_managed_span('layer', 'megatron.layer.mlp'):
                 residual_stream_recompute_context = kwargs.get(
                     "residual_stream_recompute_context", None
@@ -1171,6 +1177,8 @@ class TransformerLayer(GraphableMegatronModule, BaseTransformerLayer, TwoStageAt
                     "padding_mask": kwargs.get("padding_mask", None),
                     "packed_seq_params": kwargs.get("packed_seq_params", None),
                 }
+                if extra_mlp_kwargs:
+                    mlp_kwargs["mlp_kwargs"] = extra_mlp_kwargs
                 if residual_stream_recompute_context is not None:
                     mlp_kwargs["residual_stream_recompute_context"] = (
                         residual_stream_recompute_context
@@ -1339,6 +1347,7 @@ class TransformerLayer(GraphableMegatronModule, BaseTransformerLayer, TwoStageAt
         packed_seq_params=None,
         input_ids: Optional[Tensor] = None,
         mhc_recompute_manager: Optional['CheckpointWithoutOutputManager'] = None,
+        mlp_kwargs: dict[str, Any] | None = None,
     ) -> tuple[tuple[Tensor, Tensor | None], Tensor]:
         """Run pre-MLP norm and MLP/MoE, returning the raw output before BDA."""
         pre_mlp_layernorm_output, residual, mlp_state = self._pre_mlp_layernorm_and_residual(
@@ -1363,6 +1372,7 @@ class TransformerLayer(GraphableMegatronModule, BaseTransformerLayer, TwoStageAt
             inference_context,
             input_ids=input_ids,
             packed_seq_params=packed_seq_params,
+            **({"mlp_kwargs": mlp_kwargs} if mlp_kwargs else {}),
         )
 
         if moe_unflatten_mbs is not None:
@@ -1383,6 +1393,7 @@ class TransformerLayer(GraphableMegatronModule, BaseTransformerLayer, TwoStageAt
         input_ids: Optional[Tensor] = None,
         residual_stream_recompute_context: ResidualStreamRecomputeContext | None = None,
         mhc_state: SinglePassMHCState | None = None,
+        mlp_kwargs: dict[str, Any] | None = None,
     ) -> Tensor | list[Tensor | None]:
         """
         Perform a forward pass through the feed-forward layer.
@@ -1426,6 +1437,7 @@ class TransformerLayer(GraphableMegatronModule, BaseTransformerLayer, TwoStageAt
             inference_context,
             input_ids=input_ids,
             packed_seq_params=packed_seq_params,
+            **({"mlp_kwargs": mlp_kwargs} if mlp_kwargs else {}),
         )
 
         if moe_unflatten_mbs is not None:
@@ -1468,6 +1480,7 @@ class TransformerLayer(GraphableMegatronModule, BaseTransformerLayer, TwoStageAt
         inference_context: BaseInferenceContext | None,
         input_ids: Optional[Tensor] = None,
         packed_seq_params: Optional[PackedSeqParams] = None,
+        mlp_kwargs: dict[str, Any] | None = None,
     ):
         """Execute the MLP submodule with the appropriate variant.
 
@@ -1498,11 +1511,20 @@ class TransformerLayer(GraphableMegatronModule, BaseTransformerLayer, TwoStageAt
         using_fused_tp_inference_kernel = (
             InferenceMode.is_active() and self.config.inference_fuse_tp_communication
         )
+        if mlp_kwargs and (
+            self.recompute_mlp
+            or should_chunk_mlp_for_prefill
+            or should_chunk_mlp_for_training
+            or using_fused_tp_inference_kernel
+        ):
+            raise NotImplementedError("MLP context inputs require unchunked eager execution")
         moe_kwargs = {}
         if self.is_moe_layer and input_ids is not None:
             moe_kwargs["input_ids"] = input_ids
         if self.is_moe_layer:
             moe_kwargs["packed_seq_params"] = packed_seq_params
+        if mlp_kwargs:
+            moe_kwargs.update(mlp_kwargs)
 
         if self.recompute_mlp:
             mlp_output_with_bias = precision_aware_checkpoint(

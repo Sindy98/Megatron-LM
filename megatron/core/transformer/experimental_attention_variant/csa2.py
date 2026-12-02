@@ -172,6 +172,10 @@ class CSA2State:
                 return {}
         return {"csa2_state": self}
 
+    def mlp_kwargs(self, layer_number: int) -> dict[str, Any]:
+        """CSA2 itself supplies no MLP inputs."""
+        return {}
+
     def recompute_boundary_tensors(self) -> tuple[torch.Tensor, ...]:
         """Guard shared-K consumers even if the local attention output is unused."""
         return tuple(tensor for tensor in (self.global_kv, self.indexer_k) if tensor is not None)

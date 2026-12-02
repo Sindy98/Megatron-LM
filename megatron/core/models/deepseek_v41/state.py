@@ -79,6 +79,20 @@ def live_fields(config, boundary):
     return live
 
 
+@dataclass
+class MultimodalCSA2State(CSA2State):
+    """Shared attention state plus read-only modality metadata for MoE layers."""
+
+    image_mask: torch.Tensor | None = None
+    moe_layer_ids: frozenset[int] = frozenset()
+
+    def mlp_kwargs(self, layer_number: int) -> dict:
+        """Only modality-aware expert layers receive the mask."""
+        if self.image_mask is None or layer_number - 1 not in self.moe_layer_ids:
+            return {}
+        return {"image_mask": self.image_mask}
+
+
 class V41StateCodec:
     """One V4.1-specific schema shared by checkpoint, graph and PP boundaries.
 
@@ -108,6 +122,8 @@ class V41StateCodec:
                 add(key, (p.num_sequences + 1,), torch.int32)
         if boundary <= self.last_token_layer:
             add('tokens', (p.batch, p.sequence), torch.int64)
+        if getattr(c, 'vision_config', None) is not None and boundary < c.num_layers:
+            add('image_mask', (p.batch, p.sequence), torch.bool)
         live = live_fields(c, boundary)
         if live:
             owner = max(i for i in c.csa2_kv_source_layers if i < boundary)
@@ -168,7 +184,15 @@ class V41StateCodec:
         only on the transported prefixes and the compression ratio, so its layouts are reused.
         """
         c = self.config
-        result = CSA2State(attention_layer_ids=frozenset(range(0, c.num_layers, 2)))
+        attention_layer_ids = frozenset(range(0, c.num_layers, 2))
+        if getattr(c, 'vision_config', None) is not None:
+            result = MultimodalCSA2State(
+                attention_layer_ids=attention_layer_ids,
+                image_mask=state.get('image_mask'),
+                moe_layer_ids=frozenset(range(1, c.num_layers, 2)),
+            )
+        else:
+            result = CSA2State(attention_layer_ids=attention_layer_ids)
         result.defer_indexer_loss = True
         result.global_kv = state.get('global_kv')
         result.indexer_k = state.get('indexer_k')
